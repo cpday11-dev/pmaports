@@ -3,7 +3,7 @@ maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=device-coolpad-cpday11
 pkgdesc="Coolpad CPDAY11"
 pkgver=1
-pkgrel=25
+pkgrel=26
 url="https://github.com/cpday11-dev/docs"
 license="MIT"
 arch="aarch64"
@@ -69,6 +69,7 @@ source="
 	cpday11-ota-source.conf
 	cpday11-super-attach
 	cpday11-super-loop.service
+	cpday11-systemd-firstboot.conf
 	cpday11-sysupdate-target.conf
 	cpday11-usb-devmode.conf
 	cpday11-userdata-init
@@ -291,6 +292,8 @@ duranium() {
 		"$subpkgdir/usr/lib/systemd/system/boot.mount"
 	install -Dm644 "$srcdir/cpday11-firstboot-oobe.conf" \
 		"$subpkgdir/usr/lib/systemd/system/duranium-firstboot.service.d/10-cpday11-nura-oobe.conf"
+	install -Dm644 "$srcdir/cpday11-systemd-firstboot.conf" \
+		"$subpkgdir/usr/lib/systemd/system/systemd-firstboot.service.d/99-cpday11-non-interactive.conf"
 	install -Dm644 "$srcdir/cpday11-disable-repart.conf" \
 		"$subpkgdir/usr/lib/systemd/system/systemd-repart.service.d/99-cpday11-disable.conf"
 	install -Dm644 "$srcdir/cpday11-duranium-no-timeout.conf" \
@@ -353,6 +356,7 @@ c689402c64c12f1b3c45fcd9ce2851eb62e6e2623f79c59c51c4ee51f5dfd578368a023984065af1
 6e4b83266b651b2f45e1f1de32fd4e729b080ccd27c38745ac9a2ef09caf99bd33a399ba465a16d7bdfaa0bfa201c02b6a7dcf14e59e0f4e6f5e0a43b8891ef7  cpday11-ota-source.conf
 2bb7302f1ee56f04bd19e773118b4ae67a9efbccb6eeadb8551fabd1e780b268cfa16aacb5a9111581f873d3d79069c3e0dcfa212b45ae184dbddc4f961e5abd  cpday11-super-attach
 9e43256b8198ff745a4cf84ce0a2921d63b8d623c312f845bf2f71a2e6642a179e75686675be9b495b0dd7e1fd084155b6e31cd4e76ed90877f75780373b503e  cpday11-super-loop.service
+c3c6c4acea2d84fc6f9aaeb80a3873594ce96339a48ea0f650df04ff61b10a4cc04bb5bad4f33ccc612664ae7d0500e5f5d83e8783e287a3d36a9375b71f8986  cpday11-systemd-firstboot.conf
 8152067b2e13a075f29b21d3c2a17fd34bd7f04f3aad34b92a31b03a7664ba098cc6c0a87395196acd3ef50ecb6066a8ebe9af73e1c5b96b0c1de105b64c47cb  cpday11-sysupdate-target.conf
 e5deadeee0e1524861461cc5041932e5228dbc1152a8acf610de7c4980d85311e936dadc89188632386991e064b581036c78fb3a3274b6e859e6e84ad275434f  cpday11-usb-devmode.conf
 7080fe53e07bbee276419f1ab36df200f9ebb51f322b52514c8406f736ebe816e67e8c28f39ca6f31e07d2d78d39acbbb50b209db200c2ae7df4f1b50a1ed327  cpday11-userdata-init
