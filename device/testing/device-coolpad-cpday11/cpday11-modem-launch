@@ -1,0 +1,174 @@
+#!/bin/sh
+# Kernel-enforced read-only NVRAM + RAM tmpfs overlayfs launcher for ccci_fsd
+# and ccci_rpcd on Coolpad CPDAY11 (MT6789).
+#
+# Safety contract (fail-closed):
+#   1. Resolves nvram, nvdata, nvcfg, protect1, protect2, modem_a, modem_b
+#      strictly via /dev/disk/by-partlabel/<name>.
+#   2. Marks ALL 7 UFS block devices read-only via `blockdev --setro` and
+#      verifies `blockdev --getro == 1`.
+#   3. Mounts ext4 partitions strictly `-o ro,noload,nosuid,nodev,noexec`.
+#   4. Layers RAM tmpfs overlayfs upperdirs on top for Z:/X:/Y:/V:/S:, pure
+#      RAM tmpfs for U:/Q:, and empty mode-0555 dirs for W:/T:/R:.
+#   5. Only if every safety gate succeeds, starts ccci_rpcd and execs ccci_fsd
+#      which opens /dev/ccci_fs and triggers /sys/bus/platform/devices/d0cf000.modem/boot.
+set -eu
+
+RUN_ROOT=/run/ccci_fs
+LOWER_ROOT="$RUN_ROOT/.lower"
+WORK_ROOT="$RUN_ROOT/.overlay"
+BOOT_TRIGGER=/sys/bus/platform/devices/d0cf000.modem/boot
+LIBEXEC=/usr/lib/device-coolpad-cpday11
+CCCI_FSD_BIN="${CCCI_FSD_BIN:-$LIBEXEC/ccci_fsd}"
+CCCI_RPCD_BIN="${CCCI_RPCD_BIN:-$LIBEXEC/ccci_rpcd}"
+RPCD_READY="$RUN_ROOT/.rpcd_ready"
+
+log() {
+	echo "[cpday11-modem-launch] $*"
+}
+
+die() {
+	echo "[cpday11-modem-launch] FATAL: $*" >&2
+	echo "[cpday11-modem-launch] Failing closed — modem boot NOT triggered." >&2
+	exit 1
+}
+
+lock_ro_part() {
+	label="$1"
+	dev="/dev/disk/by-partlabel/$label"
+	tries=0
+
+	while [ ! -b "$dev" ] && [ "$tries" -lt 50 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+	[ -b "$dev" ] || die "missing partition $dev"
+	real_dev="$(readlink -f "$dev")"
+	blockdev --setro "$real_dev" || die "blockdev --setro failed on $label ($real_dev)"
+	ro_val="$(blockdev --getro "$real_dev")"
+	[ "$ro_val" = "1" ] || die "blockdev --getro != 1 on $label ($real_dev, got '$ro_val')"
+	log "locked RO: $label -> $real_dev (getro=$ro_val)"
+}
+
+mount_ro_ext4() {
+	label="$1"
+	mnt="$LOWER_ROOT/$label"
+	dev="/dev/disk/by-partlabel/$label"
+
+	mkdir -p "$mnt"
+	if mountpoint -q "$mnt"; then
+		umount "$mnt" || die "failed to unmount stale $mnt"
+	fi
+	mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$dev" "$mnt" \
+		|| die "read-only ext4 mount failed for $label ($dev)"
+	log "mounted RO ext4: $label -> $mnt"
+}
+
+setup_overlay() {
+	drive="$1"
+	lower_sub="$2"
+	target="$RUN_ROOT/$drive"
+	upper="$WORK_ROOT/$drive/upper"
+	work="$WORK_ROOT/$drive/work"
+
+	[ -d "$lower_sub" ] || die "missing lower directory $lower_sub for drive $drive:"
+	mkdir -p "$target" "$upper" "$work"
+	if mountpoint -q "$target"; then
+		umount "$target" || die "failed to unmount stale overlay $target"
+	fi
+	mount -t overlay overlay \
+		-o "lowerdir=$lower_sub,upperdir=$upper,workdir=$work" \
+		"$target" \
+		|| die "overlayfs mount failed for drive $drive: ($lower_sub)"
+	log "overlay ready: $drive: -> $target (lower=$lower_sub, upper=tmpfs)"
+}
+
+detect_slot_suffix() {
+	for src in /proc/bootconfig /proc/cmdline; do
+		if [ -r "$src" ]; then
+			slot="$(sed -n 's/.*androidboot\.slot_suffix[[:space:]]*=[[:space:]]*"\{0,1\}\(_[ab]\)"\{0,1\}.*/\1/p' "$src" | head -n 1)"
+			if [ "$slot" = "_a" ] || [ "$slot" = "_b" ]; then
+				echo "$slot"
+				return 0
+			fi
+		fi
+	done
+	# Fallback for UEFI/UKI boots without androidboot.slot_suffix: read AOSP BCAB slot from misc
+	if [ -b /dev/disk/by-partlabel/misc ]; then
+		slot="$(python3 -c '
+import struct
+with open("/dev/disk/by-partlabel/misc", "rb") as f:
+    f.seek(0x800)
+    raw = f.read(8)
+if len(raw) == 8 and struct.unpack_from("<I", raw, 4)[0] == 0x42414342:
+    s = raw[:4].split(b"\x00", 1)[0].decode("ascii", "ignore")
+    if s in ("_a", "_b"):
+        print(s)
+' 2>/dev/null || true)"
+		if [ "$slot" = "_a" ] || [ "$slot" = "_b" ]; then
+			echo "$slot"
+			return 0
+		fi
+	fi
+	echo "_a"
+}
+
+[ -c /dev/ccci_fs ] || die "/dev/ccci_fs not present"
+[ -c /dev/ccci_rpc ] || die "/dev/ccci_rpc not present"
+[ -x "$CCCI_FSD_BIN" ] || die "$CCCI_FSD_BIN not executable"
+[ -x "$CCCI_RPCD_BIN" ] || die "$CCCI_RPCD_BIN not executable"
+[ -w "$BOOT_TRIGGER" ] || die "modem boot trigger $BOOT_TRIGGER not writable"
+
+modprobe overlay 2>/dev/null || true
+
+# 1. Mark ALL NVRAM + modem image block devices read-only at kernel block layer
+for part in nvram nvdata nvcfg protect1 protect2 modem_a modem_b; do
+	lock_ro_part "$part"
+done
+
+# 2. Fresh RAM tmpfs workspace
+mkdir -p "$RUN_ROOT"
+if ! mountpoint -q "$RUN_ROOT"; then
+	mount -t tmpfs -o mode=0755,size=32M tmpfs "$RUN_ROOT" \
+		|| die "tmpfs mount failed at $RUN_ROOT"
+fi
+mkdir -p "$LOWER_ROOT" "$WORK_ROOT"
+
+# 3. Mount the 4 ext4 NVRAM partitions strictly read-only (raw nvram stays unmounted & RO)
+for part in nvdata nvcfg protect1 protect2; do
+	mount_ro_ext4 "$part"
+done
+
+# 4. Wire all 10 drives (Z/X/Y/V/S overlays, U/Q tmpfs, W/T/R empty RO)
+setup_overlay Z "$LOWER_ROOT/nvdata/md"
+setup_overlay X "$LOWER_ROOT/protect1/md"
+setup_overlay Y "$LOWER_ROOT/protect2/md"
+setup_overlay V "$LOWER_ROOT/nvdata/md_cmn"
+setup_overlay S "$LOWER_ROOT/nvcfg"
+
+mkdir -p "$RUN_ROOT/U" "$RUN_ROOT/Q"
+mkdir -p "$RUN_ROOT/W" "$RUN_ROOT/T" "$RUN_ROOT/R"
+chmod 0555 "$RUN_ROOT/W" "$RUN_ROOT/T" "$RUN_ROOT/R"
+
+# 5. Start ccci_rpcd on the active slot's modem partition and wait for readiness
+rm -f "$RPCD_READY"
+SLOT_SUFFIX="$(detect_slot_suffix)"
+MODEM_PART="/dev/disk/by-partlabel/modem${SLOT_SUFFIX}"
+[ -b "$MODEM_PART" ] || MODEM_PART=/dev/disk/by-partlabel/modem_a
+[ -b "$MODEM_PART" ] || die "missing modem partition ($MODEM_PART)"
+
+"$CCCI_RPCD_BIN" --dev /dev/ccci_rpc --md1img "$MODEM_PART" --ready-file "$RPCD_READY" &
+RPCD_PID=$!
+tries=0
+while [ ! -f "$RPCD_READY" ] && [ "$tries" -lt 50 ]; do
+	kill -0 "$RPCD_PID" 2>/dev/null || die "ccci_rpcd exited early before becoming ready"
+	sleep 0.1
+	tries=$((tries + 1))
+done
+[ -f "$RPCD_READY" ] || die "ccci_rpcd did not signal readiness within 5s"
+
+log "all 10 drives + ccci_rpcd (pid=$RPCD_PID, part=$MODEM_PART) ready (7 UFS partitions locked RO); starting ccci_fsd"
+exec "$CCCI_FSD_BIN" \
+	--dev /dev/ccci_fs \
+	--root "$RUN_ROOT" \
+	--boot-trigger "$BOOT_TRIGGER"

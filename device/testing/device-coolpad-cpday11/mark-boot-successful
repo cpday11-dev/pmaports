@@ -1,0 +1,213 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""
+Mark the active MediaTek Android A/B slot as boot-successful in the AOSP
+bootloader_control structure (magic "BCAB", offset 0x800 in the misc/para
+partition).
+
+Without this, MediaTek Preloader (ab_bootcheck.c) decrements tries_remaining
+from 7 down to 0 across mainline Linux reboots, marks the active slot
+unbootable, and triggers UFS Boot LUN rollback (or Force BROM recovery).
+"""
+
+import argparse
+import os
+import struct
+import sys
+import time
+import zlib
+
+BOOTCTRL_OFFSET = 0x800
+BOOTCTRL_SIZE = 32
+BOOTCTRL_MAGIC = 0x42414342  # "BCAB"
+SECTOR_SIZE = 4096
+
+DEFAULT_DEVICES = (
+    "/dev/disk/by-partlabel/misc",
+    "/dev/disk/by-partlabel/para",
+)
+
+
+def parse_cmdline_slot(cmdline_path="/proc/cmdline"):
+    try:
+        with open(cmdline_path, "r", encoding="ascii", errors="ignore") as f:
+            tokens = f.read().split()
+    except OSError:
+        return None
+    for tok in tokens:
+        if tok.startswith("androidboot.slot_suffix="):
+            val = tok.split("=", 1)[1].strip()
+            if val in ("_a", "_b"):
+                return val
+    return None
+
+
+def find_misc_device(explicit_dev, wait_secs=3.0):
+    if explicit_dev:
+        return explicit_dev
+    deadline = time.monotonic() + wait_secs
+    while True:
+        for path in DEFAULT_DEVICES:
+            if os.path.exists(path):
+                return path
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.1)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Mark active MediaTek A/B slot as boot-successful in misc"
+    )
+    parser.add_argument(
+        "--device",
+        help="Path to misc/para block device or image file (default: auto)",
+    )
+    parser.add_argument(
+        "--slot",
+        choices=("_a", "_b"),
+        help="Override active slot suffix (default: read androidboot.slot_suffix)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and report without writing to disk",
+    )
+    args = parser.parse_args()
+
+    dev_path = find_misc_device(args.device)
+    if not dev_path:
+        print(
+            "mark-boot-successful: misc/para partition not found, skipping",
+            file=sys.stderr,
+        )
+        return 0
+
+    cmdline_slot = args.slot or parse_cmdline_slot()
+
+    mode = "rb" if args.dry_run else "r+b"
+    with open(dev_path, mode, buffering=0) as f:
+        sector = bytearray(f.read(SECTOR_SIZE))
+        if len(sector) < BOOTCTRL_OFFSET + BOOTCTRL_SIZE:
+            print(
+                f"mark-boot-successful: {dev_path} too small ({len(sector)} bytes)",
+                file=sys.stderr,
+            )
+            return 1
+
+        raw = bytes(sector[BOOTCTRL_OFFSET : BOOTCTRL_OFFSET + BOOTCTRL_SIZE])
+        slot_bytes = raw[0:4]
+        magic, version, nb_slot_raw, _rec_tries = struct.unpack_from("<IBBB", raw, 4)
+        crc_stored = struct.unpack_from("<I", raw, 28)[0]
+        crc_calc = zlib.crc32(raw[:28]) & 0xFFFFFFFF
+
+        if magic != BOOTCTRL_MAGIC:
+            print(
+                f"mark-boot-successful: unexpected magic 0x{magic:08x} in {dev_path} (expected 0x{BOOTCTRL_MAGIC:08x}), refusing to write",
+                file=sys.stderr,
+            )
+            return 1
+
+        if version != 1:
+            print(
+                f"mark-boot-successful: unsupported bootloader_control version {version}, refusing to write",
+                file=sys.stderr,
+            )
+            return 1
+
+        nb_slot = nb_slot_raw & 0x07
+        if nb_slot < 2 or nb_slot > 4:
+            print(
+                f"mark-boot-successful: invalid nb_slot={nb_slot}, refusing to write",
+                file=sys.stderr,
+            )
+            return 1
+
+        if crc_stored != crc_calc:
+            print(
+                f"mark-boot-successful: existing CRC32 mismatch (stored=0x{crc_stored:08x} calc=0x{crc_calc:08x}), refusing to write",
+                file=sys.stderr,
+            )
+            return 1
+
+        bc_slot = slot_bytes.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        if cmdline_slot and bc_slot and cmdline_slot != bc_slot:
+            print(
+                f"mark-boot-successful: slot mismatch (cmdline={cmdline_slot!r} vs misc={bc_slot!r}), refusing to write",
+                file=sys.stderr,
+            )
+            return 1
+
+        active_slot = cmdline_slot or bc_slot
+        if active_slot == "_a":
+            slot_idx = 0
+        elif active_slot == "_b":
+            slot_idx = 1
+        else:
+            print(
+                f"mark-boot-successful: unknown active slot {active_slot!r}, refusing to write",
+                file=sys.stderr,
+            )
+            return 1
+
+        meta_off = 12 + slot_idx * 2
+        byte0 = raw[meta_off]
+        prio = byte0 & 0x0F
+        tries = (byte0 >> 4) & 0x07
+        succ = (byte0 >> 7) & 0x01
+
+        if prio == 0:
+            print(
+                f"mark-boot-successful: slot {active_slot} has priority=0, refusing to write",
+                file=sys.stderr,
+            )
+            return 1
+
+        if succ == 1 and tries == 7:
+            print(
+                f"mark-boot-successful: slot {active_slot} already marked successful (prio={prio}, tries={tries})"
+            )
+            return 0
+
+        new_byte0 = prio | (7 << 4) | (1 << 7)
+        updated = bytearray(raw)
+        updated[meta_off] = new_byte0
+        new_crc = zlib.crc32(updated[:28]) & 0xFFFFFFFF
+        struct.pack_into("<I", updated, 28, new_crc)
+
+        print(
+            f"mark-boot-successful: updating slot {active_slot} in {dev_path}: "
+            f"byte0 0x{byte0:02x}->0x{new_byte0:02x} (prio={prio}, tries {tries}->7, succ {succ}->1), "
+            f"crc 0x{crc_stored:08x}->0x{new_crc:08x}"
+        )
+
+        if args.dry_run:
+            return 0
+
+        sector[BOOTCTRL_OFFSET : BOOTCTRL_OFFSET + BOOTCTRL_SIZE] = updated
+        f.seek(0)
+        written = f.write(sector)
+        if written != len(sector):
+            print(
+                f"mark-boot-successful: short write ({written}/{len(sector)} bytes)",
+                file=sys.stderr,
+            )
+            return 1
+        os.fsync(f.fileno())
+
+        # Read back and verify
+        f.seek(BOOTCTRL_OFFSET)
+        verify = f.read(BOOTCTRL_SIZE)
+        if verify != bytes(updated):
+            print(
+                "mark-boot-successful: read-back verification failed!",
+                file=sys.stderr,
+            )
+            return 1
+
+    print(f"mark-boot-successful: slot {active_slot} marked boot-successful and verified")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

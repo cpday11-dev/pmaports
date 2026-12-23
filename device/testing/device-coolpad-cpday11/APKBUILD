@@ -1,0 +1,380 @@
+# Reference: <https://postmarketos.org/devicepkg>
+maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
+pkgname=device-coolpad-cpday11
+pkgdesc="Coolpad CPDAY11"
+pkgver=1
+pkgrel=25
+url="https://github.com/cpday11-dev/docs"
+license="MIT"
+arch="aarch64"
+options="!check !archcheck"
+depends="
+	alsa-utils
+	android-tools
+	iproute2
+	linux-postmarketos-mediatek-g99
+	mesa-vulkan-panfrost
+	modemmanager>=1.25.95_git20261117-r3
+	nura-tricks
+	opencore-amr
+	postmarketos-base
+	python3
+	util-linux-misc
+	vo-amrwbenc
+"
+makedepends="
+	android-tools
+	cpio
+	devicepkg-dev
+	dtc
+	gcc
+	glib-dev
+	gzip
+	linux-headers
+	musl-dev
+	pkgconf
+"
+subpackages="$pkgname-systemd $pkgname-duranium:duranium"
+source="
+	10-cpday11-sleep.conf
+	15-mtk-wifi.conf
+	50-mt6789-alsa.conf
+	50-mt6789-latency.conf
+	50-mt6789.pa
+	80-device-coolpad-cpday11.preset
+	85-device-coolpad-cpday11-duranium-initrd.preset
+	85-device-coolpad-cpday11-duranium.preset
+	90-cpday11-super.rules
+	99-cpday11-usb-mac.conf
+	ModemManager-mtk-ccci.conf
+	aw88395_acf.bin
+	ccci-audd.service
+	ccci-fsd.service
+	ccci_audd.c
+	ccci_fsd.c
+	ccci_rpcd.c
+	cpday11-apn-autoprov
+	cpday11-apn-autoprov.service
+	cpday11-connsys-fw.tar.xz
+	cpday11-connsys-init
+	cpday11-disable-repart.conf
+	cpday11-display-init
+	cpday11-display-init.service
+	cpday11-duranium-boot.mount
+	cpday11-duranium-no-timeout.conf
+	cpday11-duranium-ota.pub.asc
+	cpday11-firstboot-oobe.conf
+	cpday11-mark-boot-successful.service
+	cpday11-modem-launch
+	cpday11-ota-source.conf
+	cpday11-super-attach
+	cpday11-super-loop.service
+	cpday11-sysupdate-target.conf
+	cpday11-usb-devmode.conf
+	cpday11-userdata-init
+	cpday11-userdata-init.service
+	deviceinfo
+	feedbackd-coolpad-cpday11.json
+	kernel-cmdline.conf
+	kwinoutputconfig.json
+	mark-boot-successful
+	modules-initfs
+	mtk-connsys.service
+	mtk-imsd.py
+	mtk-imsd.service
+	mtk-wmt-init.c
+	mtk_volte_rtp.c
+	plasma-mobile-device-preset.conf
+	plasma-mobile-locale.conf
+	plasmakeyboardrc
+	plasmamobilerc
+	smspdu.py
+	ucm2-HiFi.conf
+	ucm2-VoiceCall.conf
+	ucm2-mt6789-mt6366.conf
+	zz-cpday11-suspend.conf
+"
+
+build() {
+	devicepkg_build $startdir $pkgname
+
+	mkdir -p "$builddir"
+
+	# Stock MediaTek LK applies dtbo_a on top of vendor_boot's DTB.
+	# Provide a valid empty DTBO overlay (0xd7b7ab1e table) so stock
+	# downstream Android overlays do not fail on the mainline DTB.
+	printf '/dts-v1/;\n/plugin/;\n/ {};\n' | \
+		dtc -@ -I dts -O dtb -o "$builddir/empty-overlay.dtbo"
+	mkdtboimg create "$builddir/dtbo.img" \
+		--page_size=2048 --id=0 --rev=0 \
+		"$builddir/empty-overlay.dtbo"
+
+	# Stock Header v4 LK concatenates init_boot's ramdisk after vendor_boot's
+	# vendor_ramdisk00. Provide an empty-cpio Header v4 init_boot.img so the
+	# stock Android /init does not overwrite Nura's /init.
+	printf '' | cpio -H newc -o | gzip -9 > "$builddir/empty-ramdisk.cpio.gz"
+	mkbootimg \
+		--header_version 4 \
+		--os_version 16.0.0 \
+		--os_patch_level 2026-08 \
+		--ramdisk "$builddir/empty-ramdisk.cpio.gz" \
+		-o "$builddir/init_boot.img"
+
+	# Native MT6789 CONNSYS WMT/Wi-Fi/Bluetooth initializer
+	${CC:-cc} -O2 -Wall -Wextra \
+		-o "$builddir/mtk-wmt-init" "$srcdir/mtk-wmt-init.c"
+
+	# Native MT6789 CCCI modem daemons (FS, RPC, CS audio bridge, VoLTE RTP)
+	${CC:-cc} -O2 -Wall -Wextra \
+		-o "$builddir/ccci_fsd" "$srcdir/ccci_fsd.c"
+	${CC:-cc} -O2 -Wall -Wextra \
+		-o "$builddir/ccci_rpcd" "$srcdir/ccci_rpcd.c"
+	${CC:-cc} -O2 -Wall -Wextra \
+		$(pkg-config --cflags gio-2.0 glib-2.0) \
+		-o "$builddir/ccci_audd" "$srcdir/ccci_audd.c" \
+		$(pkg-config --libs gio-2.0 glib-2.0)
+	${CC:-cc} -O2 -Wall -Wextra -pthread \
+		-o "$builddir/mtk_volte_rtp" "$srcdir/mtk_volte_rtp.c" -ldl
+
+	# Dearmor cpday11-dev Duranium OTA public GPG key into OpenPGP binary keyring
+	python3 -c '
+import base64, sys
+lines = open(sys.argv[1], "r", encoding="utf-8").read().splitlines()
+body, in_body = [], False
+for ln in lines:
+    s = ln.strip()
+    if not in_body:
+        if s == "":
+            in_body = True
+        continue
+    if s.startswith("=") or s.startswith("-----END"):
+        break
+    body.append(s)
+open(sys.argv[2], "wb").write(base64.b64decode("".join(body)))
+' "$srcdir/cpday11-duranium-ota.pub.asc" "$builddir/import-pubring.pgp"
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+
+	install -Dm644 "$builddir/dtbo.img" "$pkgdir/boot/dtbo.img"
+	install -Dm644 "$builddir/init_boot.img" "$pkgdir/boot/init_boot.img"
+
+	install -Dm755 "$srcdir/cpday11-display-init" \
+		"$pkgdir/usr/lib/$pkgname/cpday11-display-init"
+	install -Dm644 "$srcdir/cpday11-display-init.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm755 "$srcdir/mark-boot-successful" \
+		"$pkgdir/usr/lib/$pkgname/mark-boot-successful"
+	install -Dm644 "$srcdir/cpday11-mark-boot-successful.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/80-device-coolpad-cpday11.preset" \
+		-t "$pkgdir/usr/lib/systemd/system-preset/"
+	install -Dm644 "$srcdir/plasma-mobile-locale.conf" \
+		"$pkgdir/usr/lib/systemd/system/plasma-mobile.service.d/20-locale.conf"
+
+	install -Dm644 "$srcdir/feedbackd-coolpad-cpday11.json" \
+		"$pkgdir/usr/share/feedbackd/themes/coolpad,cpday11.json"
+	install -Dm644 "$srcdir/plasmakeyboardrc" \
+		-t "$pkgdir/etc/xdg/"
+	install -Dm644 "$srcdir/plasmamobilerc" \
+		-t "$pkgdir/etc/xdg/"
+	install -Dm644 "$srcdir/kwinoutputconfig.json" \
+		-t "$pkgdir/etc/xdg/"
+	install -Dm644 "$srcdir/plasma-mobile-device-preset.conf" \
+		"$pkgdir/usr/share/plasma-mobile-device-presets/coolpad,cpday11.conf"
+
+	# ALSA UCM2 profile for MT6789 AFE + MT6366 + AW88394 (Speaker, Earpiece, Mic)
+	install -Dm644 "$srcdir/aw88395_acf.bin" \
+		"$pkgdir/usr/lib/firmware/aw88395_acf.bin"
+	install -Dm644 "$srcdir/ucm2-mt6789-mt6366.conf" \
+		"$pkgdir/usr/share/alsa/ucm2/MediaTek/mt6789-mt6366/mt6789-mt6366.conf"
+	install -Dm644 "$srcdir/ucm2-HiFi.conf" \
+		"$pkgdir/usr/share/alsa/ucm2/MediaTek/mt6789-mt6366/HiFi.conf"
+	install -Dm644 "$srcdir/ucm2-VoiceCall.conf" \
+		"$pkgdir/usr/share/alsa/ucm2/MediaTek/mt6789-mt6366/VoiceCall.conf"
+	mkdir -p "$pkgdir/usr/share/alsa/ucm2/conf.d/mt6789-mt6366"
+	ln -sf "../../MediaTek/mt6789-mt6366/mt6789-mt6366.conf" \
+		"$pkgdir/usr/share/alsa/ucm2/conf.d/mt6789-mt6366/mt6789-mt6366.conf"
+
+	# PulseAudio interrupt-driven scheduling drop-in (disables tsched stalls on MT6789 AFE)
+	install -Dm644 "$srcdir/50-mt6789.pa" \
+		"$pkgdir/etc/pulse/default.pa.d/50-mt6789.pa"
+
+	# WirePlumber & PipeWire-Pulse headroom/latency drop-ins for MT6789 AFE
+	install -Dm644 "$srcdir/50-mt6789-alsa.conf" \
+		"$pkgdir/usr/share/wireplumber/wireplumber.conf.d/50-mt6789-alsa.conf"
+	install -Dm644 "$srcdir/50-mt6789-latency.conf" \
+		"$pkgdir/usr/share/pipewire/pipewire-pulse.conf.d/50-mt6789-latency.conf"
+
+	# MT6789 CONNSYS Wi-Fi & Bluetooth firmware, initializer, and systemd service
+	install -Dm644 "$srcdir"/connsys-fw/* \
+		-t "$pkgdir/usr/lib/firmware/"
+	install -Dm755 "$builddir/mtk-wmt-init" \
+		"$pkgdir/usr/lib/$pkgname/mtk-wmt-init"
+	install -Dm755 "$srcdir/cpday11-connsys-init" \
+		"$pkgdir/usr/lib/$pkgname/cpday11-connsys-init"
+	install -Dm644 "$srcdir/mtk-connsys.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/15-mtk-wifi.conf" \
+		"$pkgdir/etc/NetworkManager/conf.d/15-mtk-wifi.conf"
+	install -Dm644 "$srcdir/99-cpday11-usb-mac.conf" \
+		"$pkgdir/usr/lib/NetworkManager/conf.d/99-cpday11-usb-mac.conf"
+
+	# Deep standby (PSCI s2idle -> ATF BL31/SPM) systemd drop-ins
+	install -Dm644 "$srcdir/zz-cpday11-suspend.conf" \
+		"$pkgdir/etc/systemd/logind.conf.d/zz-cpday11-suspend.conf"
+	install -Dm644 "$srcdir/10-cpday11-sleep.conf" \
+		"$pkgdir/etc/systemd/sleep.conf.d/10-cpday11-sleep.conf"
+
+	# MT6789 CCCI cellular baseband daemons (RO NVRAM overlay, RPC, CS audio, VoLTE/IMS)
+	install -Dm755 "$builddir/ccci_fsd" \
+		"$pkgdir/usr/lib/$pkgname/ccci_fsd"
+	install -Dm755 "$builddir/ccci_rpcd" \
+		"$pkgdir/usr/lib/$pkgname/ccci_rpcd"
+	install -Dm755 "$builddir/ccci_audd" \
+		"$pkgdir/usr/lib/$pkgname/ccci_audd"
+	install -Dm755 "$builddir/mtk_volte_rtp" \
+		"$pkgdir/usr/lib/$pkgname/mtk_volte_rtp"
+	install -Dm755 "$srcdir/cpday11-modem-launch" \
+		"$pkgdir/usr/lib/$pkgname/cpday11-modem-launch"
+	install -Dm755 "$srcdir/cpday11-apn-autoprov" \
+		"$pkgdir/usr/lib/$pkgname/cpday11-apn-autoprov"
+	install -Dm755 "$srcdir/mtk-imsd.py" \
+		"$pkgdir/usr/lib/$pkgname/mtk-imsd.py"
+	install -Dm644 "$srcdir/smspdu.py" \
+		"$pkgdir/usr/lib/$pkgname/smspdu.py"
+	mkdir -p "$pkgdir/usr/bin"
+	ln -sf "/usr/lib/$pkgname/mtk-imsd.py" "$pkgdir/usr/bin/mtk-imsd"
+	install -Dm644 "$srcdir/ccci-fsd.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/ccci-audd.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/mtk-imsd.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/cpday11-apn-autoprov.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/ModemManager-mtk-ccci.conf" \
+		"$pkgdir/usr/lib/systemd/system/ModemManager.service.d/20-mtk-ccci.conf"
+}
+
+duranium() {
+	pkgdesc="Coolpad CPDAY11 Nura Duranium (super nested GPT + userdata LUKS2 + container stack)"
+	install_if="$pkgname=$pkgver-r$pkgrel postmarketos-duranium"
+	depends="
+		aardvark-dns
+		conmon
+		crun
+		curl
+		distrobox
+		fuse-overlayfs
+		konsole
+		losetup
+		netavark
+		nura-oobe
+		partx
+		passt
+		podman
+		shadow-subids
+		slirp4netns
+	"
+
+	install -Dm755 "$srcdir/cpday11-super-attach" \
+		"$subpkgdir/usr/lib/$pkgname/cpday11-super-attach"
+	install -Dm644 "$srcdir/cpday11-super-loop.service" \
+		"$subpkgdir/usr/lib/systemd/system/cpday11-super-loop.service"
+	install -Dm755 "$srcdir/cpday11-userdata-init" \
+		"$subpkgdir/usr/lib/$pkgname/cpday11-userdata-init"
+	install -Dm644 "$srcdir/cpday11-userdata-init.service" \
+		"$subpkgdir/usr/lib/systemd/system/cpday11-userdata-init.service"
+	install -Dm644 "$srcdir/cpday11-duranium-boot.mount" \
+		"$subpkgdir/usr/lib/systemd/system/boot.mount"
+	install -Dm644 "$srcdir/cpday11-firstboot-oobe.conf" \
+		"$subpkgdir/usr/lib/systemd/system/duranium-firstboot.service.d/10-cpday11-nura-oobe.conf"
+	install -Dm644 "$srcdir/cpday11-disable-repart.conf" \
+		"$subpkgdir/usr/lib/systemd/system/systemd-repart.service.d/99-cpday11-disable.conf"
+	install -Dm644 "$srcdir/cpday11-duranium-no-timeout.conf" \
+		"$subpkgdir/usr/lib/systemd/system/dev-mapper-root.device.d/no-timeout.conf"
+	install -Dm644 "$srcdir/cpday11-duranium-no-timeout.conf" \
+		"$subpkgdir/usr/lib/systemd/system/dev-disk-by\\x2dpartlabel-userdata.device.d/no-timeout.conf"
+	install -Dm644 "$srcdir/85-device-coolpad-cpday11-duranium-initrd.preset" \
+		"$subpkgdir/usr/lib/systemd/initrd-preset/85-device-coolpad-cpday11-duranium.preset"
+	install -Dm644 "$srcdir/85-device-coolpad-cpday11-duranium.preset" \
+		"$subpkgdir/usr/lib/systemd/system-preset/85-device-coolpad-cpday11-duranium.preset"
+	install -Dm644 "$srcdir/90-cpday11-super.rules" \
+		"$subpkgdir/usr/lib/udev/rules.d/90-cpday11-super.rules"
+	install -Dm644 "$srcdir/cpday11-sysupdate-target.conf" \
+		"$subpkgdir/usr/lib/sysupdate.d/10-usr-verity.transfer.d/cpday11-super.conf"
+	install -Dm644 "$srcdir/cpday11-sysupdate-target.conf" \
+		"$subpkgdir/usr/lib/sysupdate.d/11-usr.transfer.d/cpday11-super.conf"
+	for _t in 10-usr-verity 11-usr 20-uki 50-dev-tools-sysext 50-waydroid-sysext 51-dev-tools-confext 51-waydroid-confext; do
+		install -Dm644 "$srcdir/cpday11-ota-source.conf" \
+			"$subpkgdir/usr/lib/sysupdate.d/${_t}.transfer.d/20-cpday11-ota.conf"
+	done
+	install -Dm644 "$builddir/import-pubring.pgp" \
+		"$subpkgdir/etc/systemd/import-pubring.pgp"
+	install -Dm644 "$srcdir/cpday11-duranium-ota.pub.asc" \
+		"$subpkgdir/usr/share/$pkgname/cpday11-duranium-ota.pub.asc"
+	install -Dm644 "$srcdir/cpday11-usb-devmode.conf" \
+		"$subpkgdir/usr/lib/systemd/system/usb-signaller-developer-mode.service.d/10-cpday11-devmode.conf"
+}
+
+sha512sums="
+2c3e14b9a7cbdcedd18e8a1933eb69d44f29ef7a43b93d195c4f7d273249bf4ef9983f2c0aa4d53fb82889ac692bd017ff5e1a49fc5b828509ad381c5cb7f8d1  10-cpday11-sleep.conf
+80d02a41ede9459c53642181a3d4aedbef2adbc3bb0f5d4d3d896cf8f3a1ab72e57f88184e003040a82a8e7b124c0cca5de11a6e192e31bcdc9a7db247aca50a  15-mtk-wifi.conf
+c891b5ecbd4d16574b7e18507470958ffb7d745fc51ddf7c702fa9395cf4bf26cf3ada6e956728fe9410c1c260870cbcfadd9d7652c56deffc42646fa703ec62  50-mt6789-alsa.conf
+301588782511bb48d99c953db1773df523cbdfa7095dcb25dbc306d0d89c715fcbc36e961aae89e256cbe66efeb2797cb7d583b4aaf70300a6adcfd7e44ee9fe  50-mt6789-latency.conf
+5a4cac488ac072f49ca7ec380617d823cbf454c02dc28fd6d30920adc77eb5e6f348a713196c76b3f4b446b10328786882b3a9963c1cd3aa4651ebe4aabb493f  50-mt6789.pa
+fd108d27762f7cea7e524a1b94b8d173bb29e37ed083d081cc05bb8beb844a40d5be2f2aa38fd649203b8a2ba61aa0e7fb8c300107ee9ff40b2cefa414419106  80-device-coolpad-cpday11.preset
+af49430e25a806c0a570717a228a6d833a755eab64254ec61e582e32e8209152543591ec82d53d1bda35575e278b45596eec9085efa3ed1e77e50e2d6c9cffa1  85-device-coolpad-cpday11-duranium-initrd.preset
+2fa240009086c2e055638324d72fde0f0287174c0e89edb830d42024b1d7bb68cf8ad31ce17b5d63f65fee82d9041132d168662eac456c70503b839400af9f34  85-device-coolpad-cpday11-duranium.preset
+4c70e11f6637dc702d1544bc2bc2aa2395dec3b34a6ed2fb9c22ea9200855b0fab1690d0df0139dc1b459110456ab61bdf9dcb9f781158f7533259193169cfb3  90-cpday11-super.rules
+9b11187096998f781b0670f55bca103b723cc95d3628bc776725ddbda1f8cb74865f1171b423ac953e8c0c2cc7d9e75cda3d229b1eae61b9d0f8090fc3527dc6  99-cpday11-usb-mac.conf
+7b21c12b7c1814a3b984d4d7e274702b7527e4d00e9e5e42e1124eb17560534098a850fa5c3b0b95fdca5bedd6697df9c999e7754cfeb0e07c33d8c16ec6ab3c  ModemManager-mtk-ccci.conf
+022050099f56e7cff47e96115b0b6c05bd749fb73f2f646be4e5ba99526331516130ee6bc77f3e6789559e802671e6e610bf0419e3d52d47bde3c0c490b4a6f2  aw88395_acf.bin
+ece812f76d3080c248bb7f2460d7237188a165a8007e2cf913e32d38e4b4959246599e230abd6fc19845a74ee3c69f7935010b2a102c7a4ba9a75bc6fc8e2308  ccci-audd.service
+4912f636480b594e30b277f5e60dc2d1db89e5d4ac2edc96ddd14fe64cf3d087ee956fd5f67b40b7db9b97a1721fe9e5b5387f362528f362a3165e52f9da359a  ccci-fsd.service
+fc05dba544fe875bc1ece65046f218605b4813cfc5ce57823950ee356496705143527e709b93e06fea7ef9e2682e0c64d30a30f405cf1bc400986a5f09e6359e  ccci_audd.c
+5e3d50ecbe81584403a1e4a7b3acaae78e7b40c71cd5eff2a1999f56c4802fb6e58a4af1103d090d3e75a5f8a801e67014db57ce3f11c11720dbf5750e7c6577  ccci_fsd.c
+a0296edafef577e1f1ea30c0d0405d7be25e48301fe281be97ebceccc1cf99060029a34465f7c0e9bbb1e23a05fcfea6b1c470d0e7930edbec4724c9cf1377af  ccci_rpcd.c
+7e9abffcd7ea42c9290622f6d32098bac5a54b4a7e82182f9f34c606c3a1cf7848645035ae8ef89bb25a6101ed576940481661f984a2546b91dcd531c3da88f6  cpday11-apn-autoprov
+e509b2f35c3a748c3b1314d453776243e2090042a39a29a0b626ab24b138f1cdb43b5b0fc28ff2a459c1c05f2329553c5c9da61629152048cc502c00b348ede8  cpday11-apn-autoprov.service
+7ebf6e936b30d31264a1f7756ceab7cd1573c41eab47b7066a304001ce40672257dd41645710ddbf4922dc1ac77914489ea0a4a637f68ffb4efe1ae22b7f3acb  cpday11-connsys-fw.tar.xz
+04bf9610ac9fe5a480c718eaad6080a39327d4bb83ffdc1b5c27f33524750c98e7cdb98ac363bf2b5df069cbf3b17f2c20670371db4c76627c7bbe42c12ba44d  cpday11-connsys-init
+228109cd92d084dafe92d704a4174f561a6e90951809525c97c4ec34d8da9059f2eccf968faa2edf73bdeb3bfd399d90b5dc843f6dfc92898a9f75497cfb6814  cpday11-disable-repart.conf
+3c24dc027acf17dd741abe6d5d1f0d838fc1934755c82670c1b74d1f2646594d3db83854f11132ad7068594fadb231cc470fcd005cf5bcaa2f6ddfc5342b2b83  cpday11-display-init
+11ba4602b1676b2c7cbb7ed0ddc1c3465e1995fac38c2cfabd2fe1db7762e9a0f41c6349136fbf6f37989934428bc9bd63afca01869773818ca725dbc0642948  cpday11-display-init.service
+7ee7585f77696f563d467cad53568b04aebf38ce0ac022c5cf6a3235944de59039f388eb10c1b3a1df77023387cc6789e66898feff011e2191e9cb900b18ac37  cpday11-duranium-boot.mount
+fd264718fb46feb7d1d4bf60a0f194bf2170dc82095924873e0d98ec41596a8247fae7040cbeeb6d633eab3be864f47b18300c71a700693840748ba121162cf7  cpday11-duranium-no-timeout.conf
+0c3030d71ed6418bb3c852908bb3083c7be7679e6f8521fee79d4f9a563862cacc15a6daadf982151979f503e000e2e1efe7e3a5c50878e00d05072b7d0ec180  cpday11-duranium-ota.pub.asc
+6995a779a3bac0b00076681d9f9657e63e65ae3eb979698ce399053e62673e85563278b34e2eb24d10ce3425863b35f1a153e3c37bfca8e8c2ca62954c1799ee  cpday11-firstboot-oobe.conf
+c689402c64c12f1b3c45fcd9ce2851eb62e6e2623f79c59c51c4ee51f5dfd578368a023984065af123e7f94eb59fa2510702a0a85db208f0938752654e4c42ca  cpday11-mark-boot-successful.service
+8fd4c388b808625ce4d08dd96d8ff50e9d8c9f3b799dbb1ab9b4496302cfb27b915e3388de122d4eeed12a446c438775b4866a98d73c1a38889b46e499d447d6  cpday11-modem-launch
+6e4b83266b651b2f45e1f1de32fd4e729b080ccd27c38745ac9a2ef09caf99bd33a399ba465a16d7bdfaa0bfa201c02b6a7dcf14e59e0f4e6f5e0a43b8891ef7  cpday11-ota-source.conf
+2bb7302f1ee56f04bd19e773118b4ae67a9efbccb6eeadb8551fabd1e780b268cfa16aacb5a9111581f873d3d79069c3e0dcfa212b45ae184dbddc4f961e5abd  cpday11-super-attach
+9e43256b8198ff745a4cf84ce0a2921d63b8d623c312f845bf2f71a2e6642a179e75686675be9b495b0dd7e1fd084155b6e31cd4e76ed90877f75780373b503e  cpday11-super-loop.service
+8152067b2e13a075f29b21d3c2a17fd34bd7f04f3aad34b92a31b03a7664ba098cc6c0a87395196acd3ef50ecb6066a8ebe9af73e1c5b96b0c1de105b64c47cb  cpday11-sysupdate-target.conf
+e5deadeee0e1524861461cc5041932e5228dbc1152a8acf610de7c4980d85311e936dadc89188632386991e064b581036c78fb3a3274b6e859e6e84ad275434f  cpday11-usb-devmode.conf
+7080fe53e07bbee276419f1ab36df200f9ebb51f322b52514c8406f736ebe816e67e8c28f39ca6f31e07d2d78d39acbbb50b209db200c2ae7df4f1b50a1ed327  cpday11-userdata-init
+2b4090bf839ad92f40b20a62ffbb0cdacca85711dbe8a46030c004f7728363360dadf9db43427e74e2d0e55582af0147c79c6305c97f62bdf30d918baf6c4295  cpday11-userdata-init.service
+f4121f96428338f7f4e8de762ff1bcdc24fef1b5c9682bd1e5fa7599d9cf99caa6d341c30996d357d9edffbd353c66a7138bc43e187283ae7c345e9f0a5620c2  deviceinfo
+a5627af1912c3479040d42fcf594bbde6102c3184942220fae563ecd2a6c34636ce9d94fc4a0a59ab270d7f81f1f68faa87a3b438e9b149e522504902a00073e  feedbackd-coolpad-cpday11.json
+650cf70c21e4cdc463d9243fca33380bbe7cb0864905b778f0ae1a617e463a4359960474e59434e900156b28c121e1af2afea5e4768f1e7adabcb2d99bb7ee26  kernel-cmdline.conf
+912db6f58871e0c9fd513e05202ae700f6301c9bd42c9c7eff6fba360c50d3e7a4b33565108d1d8eaceae1a7a67a4a7448d1abfb92b92a729b38e7ded29e54e7  kwinoutputconfig.json
+4f12161b72cc497d1d661583972edee788df313aadf826128956c87e5b68f91139ab9721501d619ea553f9b26c0fdab8b90826bb28cd57d530c859c50fe639a7  mark-boot-successful
+1baa96b16d8bfe89e31f00f890f49fa1d5e414e53de0a447555d7d7a7a37d46a4f4ed01024c3a4fba4a9121ad1096813e1d2e5e99b70e459101702bcf42d7f56  modules-initfs
+91487edddfaea8bc15cac8f3590d9a358552a3d10e6b2583d61ca630c8e05dc11adefc4784c93663ad5de56698e4d68c2db713b4fb76d3fdecfda4e755222273  mtk-connsys.service
+ea7e4efa5798c8dbb2b328aa729f12286c9f3a2b6ae7aed6a3fa3898252364063f80632ed137e76275097dba08b6260e9dfb17f84e6173b46ea6312029904fb4  mtk-imsd.py
+1c1883084b9964ba190ee2958b503334b281370181d1deef956b3b014da80ec2bd305510ae8c5aea7ad017bc7271bf3168918e8208e9d7bd3026b79af085b36e  mtk-imsd.service
+7c2ea739a1a59035c2d4aaf33c36eaca91bc3e05a08ceae73fd2762ff4f007d1d8cc3e4e877c266a330fcd9bfca393d6902565b041dc2971664759aa5101ddf5  mtk-wmt-init.c
+677acac46885e837c0290c089c2459e652f94084efe8be3c0129271ed8188594df3e3d633e36fe3e4a2d004a79669ef10065c7635da0ead92d25010f89e795c4  mtk_volte_rtp.c
+8ed0679b45b576bad55972cf5f073bb2a076cab3ce5ab253857effd40a8f73520126a10cc9cc5e28806e39058783e71ce264dee716bf0e35c13f9147e7eb3620  plasma-mobile-device-preset.conf
+4bbdca658c79e012bf1e745e174a0caa379833774c6947aa5b9ba9b67c84ccdaec3746fc96e2738735e9fdfd245512627be2a28d69be518f64dc68ffb1f7b78a  plasma-mobile-locale.conf
+d279bea311e327b0db92b7830851357422761b3526934bfb23162c9e0bb3539b3c928c7a0f165c6860c59a24b9afc21a1ec72b5099722400b88ea6345c9078af  plasmakeyboardrc
+2bf6a5aa8356aa59ff4bfb7b8a5898b6ccd10ab44376618a170b494dbe2daebb10c7eb91cb84ffcb1ad7ccdd0f81404bc549739664168cf898bce369adeb8953  plasmamobilerc
+553a406409caac87dd0848a53f62579259a140597c99b710d831301b24928c0320dd85ea9a172df0cd0826d21208e83248ea163457bd90578ea0261b44ef80dc  smspdu.py
+c796ed8cbe070d0a4abfaae04f0f35aa4f03e4f5d3a0814c09193b564237af1f3d1bace4f9d30c73b58f247cc66ff5a9607356d9662c59cbbfaea46e1c4745b6  ucm2-HiFi.conf
+3c0d6fec78737be0524a5392ad9218fa8ac7bb61b9296c87f5545fbf6ee6adb3adbde1c712a936156438a061307fd9d288075cc4abfb9218a5fdd4abb46f428f  ucm2-VoiceCall.conf
+7082ef006670a5638f33c4a8969085dab4d1e04ebedd1a063d8f1bd2fc28aa1c38c8ab6b2a7fdd0357a5626e2df52bb3a8fdc375d8f07ad7c8b6fa4bf9e1f71f  ucm2-mt6789-mt6366.conf
+d2952d836bf9572ba857f518bc3a9baa45a4b8dc85ef46644f07ea78753e384165f5432803b18123e20e3e2af520b086881e44cd2493097b7aeb51133dbaf674  zz-cpday11-suspend.conf
+"

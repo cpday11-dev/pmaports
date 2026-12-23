@@ -1,0 +1,6 @@
+# Internal UFS storage (needed to discover super partition)
+ufshcd-platform
+ufs-mediatek
+
+# Touchscreen (Ilitek V6 I2C on i2c0 @ 0x41)
+ilitek_ts_i2c

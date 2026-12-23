@@ -1,0 +1,17 @@
+[Unit]
+Description=Initialize fresh LUKS2 + ext4 on blank/sentinel Android userdata for Duranium
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+Requires=dev-disk-by\x2dpartlabel-userdata.device
+After=dev-disk-by\x2dpartlabel-userdata.device systemd-udev-trigger.service
+Before=systemd-cryptsetup@root.service cryptsetup-pre.target initrd-root-device.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/device-coolpad-cpday11/cpday11-userdata-init
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=initrd-root-device.target

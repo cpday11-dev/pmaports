@@ -1,0 +1,14 @@
+[Unit]
+Description=MediaTek MT6789 CCCI Read-Only NVRAM Filesystem & RPC Daemon
+After=local-fs.target systemd-udev-trigger.service
+Before=mtk-connsys.service ModemManager.service
+Wants=ModemManager.service
+ConditionPathExists=/dev/ccci_fs
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/device-coolpad-cpday11/cpday11-modem-launch
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

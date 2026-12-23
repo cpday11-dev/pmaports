@@ -1,0 +1,4 @@
+[General]
+vibrationsEnabled=true
+vibrationDuration=50
+statusBarScaleFactor=1.25

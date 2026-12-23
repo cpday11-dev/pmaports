@@ -1,0 +1,95 @@
+{
+  "name" : "$device",
+  "parent-name" : "default",
+  "profiles" : [
+    {
+      "name" : "quiet",
+      "feedbacks" : [
+        {
+          "event-name" : "alarm-clock-elapsed",
+          "type"       : "VibraRumble",
+          "duration"   : 800,
+          "count"      : 2,
+          "pause"      : 400
+        },
+        {
+          "event-name" : "bell-terminal",
+          "type"       : "VibraRumble",
+          "duration"   : 100
+        },
+        {
+          "event-name" : "button-pressed",
+          "type"       : "VibraRumble",
+          "duration"   : 35
+        },
+        {
+          "event-name" : "button-released",
+          "type"       : "VibraRumble",
+          "duration"   : 20
+        },
+        {
+          "event-name" : "key-pressed",
+          "type"       : "VibraRumble",
+          "duration"   : 30
+        },
+        {
+          "event-name" : "key-released",
+          "type"       : "VibraRumble",
+          "duration"   : 20
+        },
+        {
+          "event-name" : "message-new-email",
+          "type"       : "VibraRumble",
+          "duration"   : 450,
+          "count"      : 3,
+          "pause"      : 150
+        },
+        {
+          "event-name" : "message-new-instant",
+          "type"       : "VibraRumble",
+          "duration"   : 200
+        },
+        {
+          "event-name" : "message-new-sms",
+          "type"       : "VibraRumble",
+          "duration"   : 450,
+          "count"      : 2,
+          "pause"      : 150
+        },
+        {
+          "event-name" : "message-sent-instant",
+          "type"       : "VibraRumble",
+          "duration"   : 100
+        },
+        {
+          "event-name" : "notification-new-generic",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 1.0, 0.0, 1.0 ],
+          "durations"  : [ 60, 180, 60 ]
+        },
+        {
+          "event-name" : "phone-incoming-call",
+          "type"       : "VibraRumble",
+          "duration"   : 800,
+          "count"      : 2,
+          "pause"      : 400
+        },
+        {
+          "event-name" : "theme-demo",
+          "type"       : "VibraRumble",
+          "duration"   : 400
+        },
+        {
+          "event-name" : "timeout-completed",
+          "type"       : "VibraRumble",
+          "duration"   : 250
+        },
+        {
+          "event-name" : "window-close",
+          "type"       : "VibraRumble",
+          "duration"   : 45
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+# Maintainer: cpday11-dev <dev@cpday11-dev.github.io>
+pkgname=nura-tricks
+pkgver=1.1.0
+pkgrel=0
+pkgdesc="Nura Tricks Kirigami app for container China mirror switch, AI apps, and native ARM64 Steam"
+url="https://github.com/cpday11-dev/nura-tricks"
+arch="aarch64 x86_64"
+license="MIT"
+depends="
+	curl
+	kirigami
+	kirigami-addons
+	polkit
+	python3
+	qt6-qtbase
+	qt6-qtdeclarative
+	qt6-qtsvg
+"
+makedepends="
+	cmake
+	desktop-file-utils
+	python3
+	qt6-qtbase-dev
+	qt6-qtdeclarative-dev
+	qt6-qtshadertools-dev
+	qt6-qtsvg-dev
+	samurai
+"
+_commit="a1c703835751c3b6cbb0fe47386434cd56f003e9"
+source="
+	nura-tricks-$_commit.tar.gz::https://github.com/cpday11-dev/nura-tricks/archive/$_commit.tar.gz
+"
+builddir="$srcdir/nura-tricks-$_commit"
+
+build() {
+	cmake -B build -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-S "$builddir"
+	cmake --build build ${JOBS:+-j ${JOBS}}
+}
+
+check() {
+	PYTHONDONTWRITEBYTECODE=1 python3 "$builddir/test_nura_tricks.py"
+	desktop-file-validate "$builddir/eco.nura.Tricks.desktop"
+}
+
+package() {
+	DESTDIR="$pkgdir" cmake --install build
+
+	install -Dm755 "$builddir/nura-tricks-root-helper" \
+		"$pkgdir/usr/libexec/nura-tricks/root-helper"
+	install -Dm755 "$builddir/nura-tricks-manager" \
+		"$pkgdir/usr/libexec/nura-tricks/ai-manager.py"
+	mkdir -p "$pkgdir/usr/bin"
+	ln -sf ../libexec/nura-tricks/ai-manager.py \
+		"$pkgdir/usr/bin/nura-ai-apps"
+
+	install -Dm644 "$builddir/apps.json" \
+		"$pkgdir/usr/share/nura-tricks/apps.json"
+	install -Dm644 "$builddir/app-antigravity.png" \
+		"$pkgdir/usr/share/nura-tricks/icons/app-antigravity.png"
+	install -Dm644 "$builddir/app-chatgpt.png" \
+		"$pkgdir/usr/share/nura-tricks/icons/app-chatgpt.png"
+	install -Dm644 "$builddir/app-dsh-desktop.png" \
+		"$pkgdir/usr/share/nura-tricks/icons/app-dsh-desktop.png"
+	install -Dm644 "$builddir/app-steam.svg" \
+		"$pkgdir/usr/share/nura-tricks/icons/app-steam.svg"
+
+	install -Dm644 "$builddir/eco.nura.Tricks.svg" \
+		"$pkgdir/usr/share/icons/hicolor/scalable/apps/eco.nura.Tricks.svg"
+	install -Dm644 "$builddir/eco.nura.Tricks.desktop" \
+		"$pkgdir/usr/share/applications/eco.nura.Tricks.desktop"
+	install -Dm644 "$builddir/eco.nura.tricks.policy" \
+		"$pkgdir/usr/share/polkit-1/actions/eco.nura.tricks.policy"
+}
+
+sha512sums="
+b495b5c9ad08502d0093af619dc2678ddd084507989a72a2c8eb8a84e78ba3545fc9c7b49441facc18c12819895fc31bdf9e9d09e0d879dade340f1ddffc43fa  nura-tricks-a1c703835751c3b6cbb0fe47386434cd56f003e9.tar.gz
+"

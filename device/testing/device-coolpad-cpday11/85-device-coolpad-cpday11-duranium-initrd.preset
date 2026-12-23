@@ -1,0 +1,3 @@
+enable cpday11-super-loop.service
+enable cpday11-userdata-init.service
+disable systemd-repart.service

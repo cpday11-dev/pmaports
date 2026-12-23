@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""
+Android-style automatic APN provisioning for Coolpad CPDAY11 (Nura / Plasma Mobile).
+
+Ensures that inserting any SIM card automatically yields a working NetworkManager
+GSM profile without requiring manual APN setup:
+  1. Never modifies or duplicates if the user already has a GSM profile for the SIM
+     (matching gsm.sim-id == ICCID, or a generic profile with empty sim-id).
+  2. Resolves APN in Android priority order:
+     a) Modem LTE initial-attach 3GPP profile (mmcli --3gpp-profile-manager-list),
+        which works for any global carrier/MVNO (e.g. CMLink HK 45412 -> cmlink).
+     b) Built-in CN/HK/MVNO fast fallback table.
+     c) /usr/share/mobile-broadband-provider-info/apns-conf.xml (AOSP format).
+     d) /usr/share/mobile-broadband-provider-info/serviceproviders.xml (GNOME/KDE).
+  3. Creates the NetworkManager GSM profile (autoconnect=yes, roaming allowed so
+     roaming SIMs work immediately; user toggles in Plasma Mobile persist cleanly).
+  4. Watches ModemManager D-Bus signals via dbus-monitor so hot-swapped or
+     PIN-unlocked SIMs are also provisioned automatically with 0% idle CPU.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+SKIP_APNS = {
+    "", "--", "ims", "sos", "emergency", "xcap", "hos", "fota", "mms", "ut",
+    "supl", "cbs", "ia", "entitlement", "mcx",
+}
+
+BUILTIN_FALLBACKS = [
+    # (mcc, mnc, spn_substring_lower_or_None, display_name, apn, user, pwd)
+    ("454", "12", "cmlink", "CMLink", "cmlink", "", ""),
+    ("454", "12", None, "CMHK", "cmhk", "", ""),
+    ("460", "00", None, "China Mobile", "cmnet", "", ""),
+    ("460", "02", None, "China Mobile", "cmnet", "", ""),
+    ("460", "04", None, "China Mobile", "cmnet", "", ""),
+    ("460", "07", None, "China Mobile", "cmnet", "", ""),
+    ("460", "08", None, "China Mobile", "cmnet", "", ""),
+    ("460", "01", None, "China Unicom", "3gnet", "", ""),
+    ("460", "06", None, "China Unicom", "3gnet", "", ""),
+    ("460", "09", None, "China Unicom", "3gnet", "", ""),
+    ("460", "03", None, "China Telecom", "ctnet", "", ""),
+    ("460", "05", None, "China Telecom", "ctnet", "", ""),
+    ("460", "11", None, "China Telecom", "ctnet", "", ""),
+    ("460", "15", None, "China Broadnet", "cbnnet", "", ""),
+]
+
+APNS_CONF_XML = "/usr/share/mobile-broadband-provider-info/apns-conf.xml"
+SERVICEPROVIDERS_XML = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
+
+
+def log(msg: str) -> None:
+    print(f"[cpday11-apn-autoprov] {msg}", flush=True)
+
+
+def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str]:
+    try:
+        cp = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        )
+        return cp.returncode, cp.stdout
+    except Exception as exc:
+        log(f"command {cmd[0]} failed: {exc}")
+        return 1, ""
+
+
+def run_json(cmd: list[str], timeout: int = 15):
+    rc, out = run_cmd(cmd, timeout=timeout)
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def list_modem_ids() -> list[str]:
+    data = run_json(["mmcli", "-L", "-J"])
+    if not data:
+        return []
+    ids = []
+    for path in data.get("modem-list", []):
+        m = re.search(r"/Modem/(\d+)$", str(path))
+        if m:
+            ids.append(m.group(1))
+    return ids
+
+
+def has_existing_gsm_profile(iccid: str) -> bool:
+    rc, out = run_cmd(["nmcli", "-t", "-f", "UUID,TYPE", "con", "show"])
+    if rc != 0:
+        return False
+    for line in out.splitlines():
+        parts = line.split(":", 1)
+        if len(parts) != 2 or parts[1] != "gsm":
+            continue
+        uuid = parts[0]
+        rc2, props = run_cmd(
+            ["nmcli", "-t", "-f", "gsm.sim-id,gsm.apn", "con", "show", uuid]
+        )
+        if rc2 != 0:
+            continue
+        sim_id = ""
+        apn = ""
+        for pline in props.splitlines():
+            if pline.startswith("gsm.sim-id:"):
+                sim_id = pline.split(":", 1)[1].strip()
+            elif pline.startswith("gsm.apn:"):
+                apn = pline.split(":", 1)[1].strip()
+        if iccid and sim_id == iccid:
+            return True
+        if not sim_id and apn:
+            return True
+    return False
+
+
+def apn_from_3gpp_profiles(modem_id: str) -> str | None:
+    data = run_json(["mmcli", "-m", modem_id, "--3gpp-profile-manager-list", "-J"])
+    if not data:
+        return None
+    entries = (
+        data.get("modem", {})
+        .get("3gpp", {})
+        .get("profile-manager", {})
+        .get("list", [])
+    )
+    for entry in entries:
+        if isinstance(entry, dict):
+            apn = str(entry.get("apn", "")).strip()
+        else:
+            m = re.search(r"\bapn:\s*([^,\s]+)", str(entry))
+            apn = m.group(1).strip() if m else ""
+        if apn and apn.lower() not in SKIP_APNS:
+            return apn
+    return None
+
+
+def apn_from_builtin(mcc: str, mnc: str, spn: str) -> tuple[str, str, str, str] | None:
+    spn_l = spn.lower()
+    for b_mcc, b_mnc, b_spn, name, apn, user, pwd in BUILTIN_FALLBACKS:
+        if b_mcc == mcc and b_mnc == mnc:
+            if b_spn is None or (spn_l and b_spn in spn_l):
+                return name, apn, user, pwd
+    return None
+
+
+def apn_from_apns_conf(mcc: str, mnc: str, spn: str) -> tuple[str, str, str, str] | None:
+    if not os.path.isfile(APNS_CONF_XML):
+        return None
+    try:
+        root = ET.parse(APNS_CONF_XML).getroot()
+    except Exception:
+        return None
+    spn_l = spn.lower()
+    best = None
+    for elem in root.findall("apn"):
+        if elem.attrib.get("mcc") != mcc or elem.attrib.get("mnc") != mnc:
+            continue
+        apn = elem.attrib.get("apn", "").strip()
+        if not apn or apn.lower() in SKIP_APNS:
+            continue
+        types = {t.strip().lower() for t in elem.attrib.get("type", "default").split(",")}
+        if "default" not in types and "*" not in types:
+            continue
+        carrier = elem.attrib.get("carrier", "").strip() or spn or apn
+        user = elem.attrib.get("user", "").strip()
+        pwd = elem.attrib.get("password", "").strip()
+        cand = (carrier, apn, user, pwd)
+        if spn_l and spn_l in carrier.lower():
+            return cand
+        if best is None:
+            best = cand
+    return best
+
+
+def apn_from_serviceproviders(mcc: str, mnc: str, spn: str) -> tuple[str, str, str, str] | None:
+    if not os.path.isfile(SERVICEPROVIDERS_XML):
+        return None
+    try:
+        root = ET.parse(SERVICEPROVIDERS_XML).getroot()
+    except Exception:
+        return None
+    spn_l = spn.lower()
+    best = None
+    for provider in root.findall(".//provider"):
+        pname_el = provider.find("name")
+        pname = (pname_el.text or "").strip() if pname_el is not None else ""
+        gsm = provider.find("gsm")
+        if gsm is None:
+            continue
+        matched = any(
+            nid.attrib.get("mcc") == mcc and nid.attrib.get("mnc") == mnc
+            for nid in gsm.findall("network-id")
+        )
+        if not matched:
+            continue
+        for apn_el in gsm.findall("apn"):
+            apn = apn_el.attrib.get("value", "").strip()
+            if not apn or apn.lower() in SKIP_APNS:
+                continue
+            usage = apn_el.find("usage")
+            if usage is not None and usage.attrib.get("type", "internet") != "internet":
+                continue
+            user_el = apn_el.find("username")
+            pwd_el = apn_el.find("password")
+            user = (user_el.text or "").strip() if user_el is not None else ""
+            pwd = (pwd_el.text or "").strip() if pwd_el is not None else ""
+            cand = (pname or spn or apn, apn, user, pwd)
+            if spn_l and pname and spn_l in pname.lower():
+                return cand
+            if best is None:
+                best = cand
+    return best
+
+
+def provision_modem(modem_id: str, wait_attach: bool = True) -> bool:
+    mdata = run_json(["mmcli", "-m", modem_id, "-J"])
+    if not mdata:
+        return False
+    modem = mdata.get("modem", {})
+    sim_path = str(modem.get("generic", {}).get("sim", ""))
+    sim_m = re.search(r"/SIM/(\d+)$", sim_path)
+    if not sim_m:
+        return False
+    sim_id = sim_m.group(1)
+
+    sdata = run_json(["mmcli", "-i", sim_id, "-J"])
+    if not sdata:
+        return False
+    props = sdata.get("sim", {}).get("properties", {})
+    if str(props.get("active", "")).lower() != "yes":
+        return False
+
+    iccid = str(props.get("iccid", "")).strip()
+    if iccid == "--":
+        iccid = ""
+    imsi = str(props.get("imsi", "")).strip()
+    if imsi == "--":
+        imsi = ""
+    if not iccid and not imsi:
+        return False
+
+    if has_existing_gsm_profile(iccid):
+        log(f"modem{modem_id}: GSM profile already configured for SIM {iccid or imsi}")
+        return True
+
+    op_code = str(props.get("operator-code", "")).strip()
+    if op_code in ("", "--") and len(imsi) >= 5:
+        op_code = imsi[:5]
+    mcc = op_code[:3] if len(op_code) >= 5 else ""
+    mnc = op_code[3:] if len(op_code) >= 5 else ""
+    spn = str(props.get("operator-name", "")).strip()
+    if spn == "--":
+        spn = ""
+
+    # Wait briefly for LTE packet service attach so the modem populates 3GPP profile 0
+    if wait_attach:
+        for _ in range(10):
+            ps = str(modem.get("3gpp", {}).get("packet-service-state", "")).lower()
+            if ps == "attached":
+                break
+            time.sleep(1)
+            mdata = run_json(["mmcli", "-m", modem_id, "-J"])
+            if not mdata:
+                break
+            modem = mdata.get("modem", {})
+
+    name = spn or ""
+    apn = ""
+    user = ""
+    pwd = ""
+    source = ""
+
+    net_apn = apn_from_3gpp_profiles(modem_id)
+    if net_apn:
+        apn = net_apn
+        name = spn or net_apn
+        source = "3gpp-profile-manager"
+    else:
+        for label, fn in (
+            ("builtin", apn_from_builtin),
+            ("apns-conf.xml", apn_from_apns_conf),
+            ("serviceproviders.xml", apn_from_serviceproviders),
+        ):
+            res = fn(mcc, mnc, spn) if (mcc and mnc) else None
+            if res:
+                cand_name, apn, user, pwd = res
+                name = spn or cand_name or apn
+                source = label
+                break
+
+    if not apn:
+        log(f"modem{modem_id}: could not resolve APN for SIM {iccid or imsi} (mccmnc={op_code}, spn='{spn}')")
+        return False
+
+    cmd = [
+        "nmcli", "con", "add",
+        "type", "gsm",
+        "ifname", "*",
+        "con-name", name,
+        "gsm.apn", apn,
+        "gsm.home-only", "no",
+        "ipv4.method", "auto",
+        "ipv6.method", "auto",
+        "connection.autoconnect", "yes",
+    ]
+    if iccid:
+        cmd += ["gsm.sim-id", iccid]
+    if user:
+        cmd += ["gsm.username", user]
+    if pwd:
+        cmd += ["gsm.password", pwd]
+
+    rc, out = run_cmd(cmd)
+    if rc == 0:
+        log(f"modem{modem_id}: auto-provisioned GSM profile '{name}' (apn={apn}, sim-id={iccid or '-'}, via={source})")
+        return True
+    log(f"modem{modem_id}: nmcli failed (rc={rc}): {out.strip()}")
+    return False
+
+
+def provision_all(wait_attach: bool = True) -> bool:
+    ok_any = False
+    for mid in list_modem_ids():
+        if provision_modem(mid, wait_attach=wait_attach):
+            ok_any = True
+    return ok_any
+
+
+def watch_dbus() -> None:
+    if not os.path.exists("/usr/sbin/dbus-monitor") and not os.path.exists("/usr/bin/dbus-monitor"):
+        return
+    dbus_mon = "/usr/sbin/dbus-monitor" if os.path.exists("/usr/sbin/dbus-monitor") else "/usr/bin/dbus-monitor"
+    proc = subprocess.Popen(
+        [dbus_mon, "--system", "type='signal',sender='org.freedesktop.ModemManager1'"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    last_check = 0.0
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if (
+            "InterfacesAdded" in line
+            or "org.freedesktop.ModemManager1.Modem" in line
+            or "org.freedesktop.ModemManager1.Sim" in line
+        ):
+            now = time.monotonic()
+            if now - last_check >= 3.0:
+                last_check = now
+                provision_all(wait_attach=False)
+
+
+def main() -> int:
+    # Wait up to 60s at boot for ModemManager + SIM + NetworkManager
+    for attempt in range(30):
+        rc, _ = run_cmd(["nmcli", "-t", "general", "status"])
+        if rc == 0 and provision_all(wait_attach=True):
+            break
+        time.sleep(2)
+    watch_dbus()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

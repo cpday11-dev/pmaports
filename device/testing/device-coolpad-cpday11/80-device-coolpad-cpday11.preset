@@ -1,0 +1,7 @@
+enable cpday11-mark-boot-successful.service
+enable cpday11-display-init.service
+enable mtk-connsys.service
+enable ccci-fsd.service
+enable ccci-audd.service
+enable mtk-imsd.service
+enable cpday11-apn-autoprov.service

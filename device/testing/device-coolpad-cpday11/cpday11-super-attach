@@ -1,0 +1,38 @@
+#!/bin/sh
+# Attach Android UFS LUN2 `super` partition (4096-byte logical sectors) as a
+# partitioned loop device so systemd-veritysetup@usr.service, boot.mount, and
+# systemd-sysupdate can discover the nested GPT (ESP + usr_A/B + vty_A/B)
+# without touching Android's physical UFS GPT (/dev/sdc).
+set -eu
+
+SUPER_BY_LABEL="/dev/disk/by-partlabel/super"
+tries=0
+while [ ! -b "$SUPER_BY_LABEL" ] && [ "$tries" -lt 100 ]; do
+	sleep 0.1
+	tries=$((tries + 1))
+done
+[ -b "$SUPER_BY_LABEL" ] || {
+	echo "[cpday11-super-attach] FATAL: $SUPER_BY_LABEL not found" >&2
+	exit 1
+}
+
+REAL_SUPER="$(readlink -f "$SUPER_BY_LABEL")"
+LOOP_DEV="$(losetup -j "$REAL_SUPER" -O NAME --noheadings 2>/dev/null | head -n 1 || true)"
+
+if [ -z "$LOOP_DEV" ]; then
+	LOOP_DEV="$(losetup --sector-size 4096 --partscan --direct-io=on -f --show "$REAL_SUPER")"
+	echo "[cpday11-super-attach] attached $REAL_SUPER -> $LOOP_DEV (4K sectors, partscan)"
+else
+	echo "[cpday11-super-attach] already attached $REAL_SUPER -> $LOOP_DEV"
+	partx -u "$LOOP_DEV" 2>/dev/null || true
+fi
+
+mkdir -p /run
+printf '%s\n' "$LOOP_DEV" > /run/cpday11-super-dev
+ln -sf "$LOOP_DEV" /dev/cpday11-super
+
+udevadm trigger --action=change --sysname-match="$(basename "$LOOP_DEV")*" 2>/dev/null || true
+udevadm settle --timeout=15 2>/dev/null || true
+
+echo "[cpday11-super-attach] partitions ready on $LOOP_DEV:"
+ls -l "${LOOP_DEV}"* 2>/dev/null || true

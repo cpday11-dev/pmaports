@@ -1,0 +1,17 @@
+[Unit]
+Description=Attach UFS super partition as partitioned 4K loop device for Duranium
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+Requires=dev-disk-by\x2dpartlabel-super.device
+After=dev-disk-by\x2dpartlabel-super.device systemd-udev-trigger.service
+Before=systemd-veritysetup@usr.service initrd-root-fs.target local-fs-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/device-coolpad-cpday11/cpday11-super-attach
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=initrd-root-device.target

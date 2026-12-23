@@ -1,0 +1,6 @@
+# MT6789 AFE DMA pointer updates can stall PulseAudio timer-based scheduling
+# (tsched=1), causing playback hangs and module-alsa-card recovery churn.
+# Reload module-udev-detect with interrupt-driven scheduling (tsched=0).
+unload-module module-udev-detect
+unload-module module-alsa-card
+load-module module-udev-detect tsched=0

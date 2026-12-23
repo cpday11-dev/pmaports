@@ -1,0 +1,116 @@
+# Kernel config based on upstream Nura MR !8365 (mtk_g99-mainline rebased onto Linux 7.4)
+maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
+pkgname=linux-postmarketos-mediatek-g99
+pkgver=7.4
+pkgrel=8
+pkgdesc="Mainline Linux 7.4 kernel for MediaTek MT6789/MT8781 (Helio G99) devices"
+arch="aarch64"
+_carch="arm64"
+_flavor="postmarketos-mediatek-g99"
+url="https://github.com/cpday11-dev/linux"
+license="GPL-2.0-only"
+options="!strip !check !tracedeps
+	pmb:cross-native
+"
+makedepends="
+	android-tools
+	bison
+	clang
+	elfutils-dev
+	findutils
+	flex
+	linux-headers
+	lld
+	llvm
+	lz4
+	openssl-dev
+	pahole
+	perl
+	python3
+	zstd
+"
+
+_commit="013d2379f5ffbbfa6b76a052ade40d7783102a78"
+_connsys_commit="33314746dce310e3a20ec8273d8037510a6fbb3c"
+_config="config-$_flavor.$arch"
+
+source="
+	linux-$_commit.tar.gz::https://github.com/cpday11-dev/linux/archive/$_commit.tar.gz
+	mt6789-connsys-$_connsys_commit.tar.gz::https://github.com/cpday11-dev/mt6789-connsys/archive/$_connsys_commit.tar.gz
+	$_config
+"
+
+builddir="$srcdir/linux-$_commit"
+
+prepare() {
+	default_prepare
+	cp "$srcdir/$_config" .config
+	make ARCH="$_carch" LLVM=1 olddefconfig
+}
+
+build() {
+	unset CC LDFLAGS
+	make ARCH="$_carch" LLVM=1 DTC_FLAGS="-@" \
+		KBUILD_BUILD_VERSION="$((pkgrel + 1))-$_flavor" \
+		Image vmlinuz.efi modules dtbs
+
+	# Build out-of-tree MediaTek MT6789 CONNSYS Wi-Fi & Bluetooth modules
+	make -C "$builddir" M="$srcdir/mt6789-connsys-$_connsys_commit" \
+		ARCH="$_carch" LLVM=1 \
+		modules
+
+	# Compress ARM64 Image using legacy LZ4 matching stock MediaTek LK boot_a.img
+	lz4 -l -9 --favor-decSpeed -f \
+		"$builddir/arch/$_carch/boot/Image" \
+		"$builddir/arch/$_carch/boot/Image.lz4"
+}
+
+package() {
+	mkdir -p "$pkgdir"/boot
+
+	install -Dm644 "$builddir/arch/$_carch/boot/Image.lz4" \
+		"$pkgdir/boot/vmlinuz"
+	install -Dm644 "$builddir/arch/$_carch/boot/vmlinuz.efi" \
+		"$pkgdir/boot/linux.efi"
+
+	make modules_install dtbs_install \
+		ARCH="$_carch" \
+		LLVM=1 \
+		INSTALL_PATH="$pkgdir/boot/" \
+		INSTALL_MOD_PATH="$pkgdir/usr" \
+		INSTALL_MOD_STRIP=1 \
+		INSTALL_DTBS_PATH="$pkgdir/boot/dtbs"
+	make -C "$builddir" M="$srcdir/mt6789-connsys-$_connsys_commit" \
+		ARCH="$_carch" \
+		LLVM=1 \
+		INSTALL_MOD_PATH="$pkgdir/usr" \
+		INSTALL_MOD_DIR="extra/mtk-connsys" \
+		INSTALL_MOD_STRIP=1 \
+		modules_install
+	rm -f "$pkgdir"/usr/lib/modules/*/build "$pkgdir"/usr/lib/modules/*/source
+
+	# Stock MediaTek LK on Coolpad CPDAY11 requires vendor_boot's DTB blob to
+	# carry an unpadded Android DT table header (0xd7b7ab1e) where
+	# file_len == total_size == 64 + len(dtb). Do NOT use mkdtboimg --page_size=2048
+	# because trailing zero padding triggers LK ufdt_apply_overlay "Bad fdt size!".
+	python3 -c '
+import struct, sys
+dtb = open(sys.argv[1], "rb").read()
+assert dtb[:4] == b"\xd0\x0d\xfe\xed", "invalid FDT magic"
+total = 64 + len(dtb)
+hdr = struct.pack(">8I", 0xd7b7ab1e, total, 32, 32, 1, 32, 4096, 0)
+ent = struct.pack(">8I", len(dtb), 64, 0, 0, 0, 0, 0, 0)
+open(sys.argv[2], "wb").write(hdr + ent + dtb)
+' \
+		"$pkgdir/boot/dtbs/mediatek/mt6789-coolpad-cpday11.dtb" \
+		"$pkgdir/boot/dtbs/mediatek/mt6789-coolpad-cpday11-dtimg.dtb"
+
+	install -Dm644 "$builddir/include/config/kernel.release" \
+		"$pkgdir/usr/share/kernel/$_flavor/kernel.release"
+}
+
+sha512sums="
+d001e7044e1a09c121c1922f2a6da37a46f942bcc6efab472a84dcd5d2449520856dd174ac5d6ff0c4f99b9bc0132cda237f1e4cac7928f9c4ac7cf909ee9c7f  linux-013d2379f5ffbbfa6b76a052ade40d7783102a78.tar.gz
+9cfdad205ca188f28492a6b9a71ee17c8c9af35e798a1baa42801df17b340efb7d780f5cc565fa4a36c161a52d8f774ef48968634379655c6320deddeef6001c  mt6789-connsys-33314746dce310e3a20ec8273d8037510a6fbb3c.tar.gz
+38a50e958e6ae9f3406fab4e8aab53f2b2c97eb76097b44103b9bc852f8577171e62485b424c4897338c1f640ddb51dc86191489e799efeea1c6f40ace622da6  config-postmarketos-mediatek-g99.aarch64
+"

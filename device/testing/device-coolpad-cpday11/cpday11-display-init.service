@@ -1,0 +1,11 @@
+[Unit]
+Description=Ensure Coolpad CPDAY11 DSI display is initialized before OOBE and display manager
+After=systemd-udev-trigger.service plymouth-quit.service plymouth-quit-wait.service
+Before=duranium-firstboot.service greetd.service plasma-mobile.service display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/device-coolpad-cpday11/cpday11-display-init
+
+[Install]
+WantedBy=multi-user.target

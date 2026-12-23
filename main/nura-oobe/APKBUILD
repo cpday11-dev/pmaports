@@ -1,0 +1,53 @@
+# Maintainer: cpday11-dev <dev@cpday11-dev.github.io>
+pkgname=nura-oobe
+pkgver=1.0.0
+pkgrel=0
+pkgdesc="Custom touch-first Chinese/English Out-Of-Box Experience (OOBE) for Nura Duranium"
+url="https://github.com/cpday11-dev/nura-oobe"
+arch="aarch64 x86_64"
+license="MIT"
+depends="
+	font-noto-cjk
+	python3
+	qt6-qtbase
+	qt6-qtdeclarative
+	qt6-qtsvg
+"
+makedepends="
+	cmake
+	python3
+	qt6-qtbase-dev
+	qt6-qtdeclarative-dev
+	qt6-qtshadertools-dev
+	qt6-qtsvg-dev
+	samurai
+"
+_commit="60d7fe5ad01c7896b1493d0295c0fbc97e4b9144"
+source="
+	nura-oobe-$_commit.tar.gz::https://github.com/cpday11-dev/nura-oobe/archive/$_commit.tar.gz
+"
+builddir="$srcdir/nura-oobe-$_commit"
+
+build() {
+	cmake -B build -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-S "$builddir"
+	cmake --build build ${JOBS:+-j ${JOBS}}
+}
+
+check() {
+	PYTHONDONTWRITEBYTECODE=1 python3 "$builddir/test_nura_oobe.py"
+}
+
+package() {
+	DESTDIR="$pkgdir" cmake --install build
+	install -Dm755 "$builddir/nura-oobe-apply" \
+		"$pkgdir/usr/libexec/nura-oobe/nura-oobe-apply"
+	install -Dm755 "$builddir/nura-oobe-session" \
+		"$pkgdir/usr/libexec/nura-oobe/nura-oobe-session"
+}
+
+sha512sums="
+34e25e67310ef6b8776b8b7fc2a655a32945947cf228d01e5c221eb84393d5dfb3c3e497c35ba249bd05237cf680601ec796daf08ab8862c801be8220417c29f  nura-oobe-60d7fe5ad01c7896b1493d0295c0fbc97e4b9144.tar.gz
+"

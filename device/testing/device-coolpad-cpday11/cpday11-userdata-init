@@ -1,0 +1,74 @@
+#!/bin/sh
+# First-boot safe LUKS2 + ext4 initializer for Android UFS `userdata` on
+# Coolpad CPDAY11 Nura Duranium.
+#
+# Safety contract:
+#   - If `userdata` already contains a LUKS2 container (crypto_LUKS), do NOTHING.
+#   - Only format when `userdata` carries our explicit first-flash sentinel
+#     ("CPDAY11_DURANIUM_INIT_USERDATA") OR its first 64 KiB are all zero
+#     (after `fastboot erase userdata`).
+#   - Generates a unique per-device random LUKS2 volume key on-device with an
+#     empty initial passphrase (auto-unlocked via /dev/null until the user sets
+#     a custom passphrase in Nura OOBE).
+set -eu
+
+USERDATA_BY_LABEL="/dev/disk/by-partlabel/userdata"
+tries=0
+while [ ! -b "$USERDATA_BY_LABEL" ] && [ "$tries" -lt 100 ]; do
+	sleep 0.1
+	tries=$((tries + 1))
+done
+[ -b "$USERDATA_BY_LABEL" ] || {
+	echo "[cpday11-userdata-init] WARNING: $USERDATA_BY_LABEL not found" >&2
+	exit 0
+}
+
+REAL_DEV="$(readlink -f "$USERDATA_BY_LABEL")"
+FSTYPE="$(blkid -o value -s TYPE "$REAL_DEV" 2>/dev/null || true)"
+
+if [ "$FSTYPE" = "crypto_LUKS" ]; then
+	echo "[cpday11-userdata-init] $REAL_DEV is already crypto_LUKS; preserving user data."
+	exit 0
+fi
+
+SHOULD_INIT=0
+MAGIC="$(dd if="$REAL_DEV" bs=32 count=1 2>/dev/null | tr -d '\0' || true)"
+case "$MAGIC" in
+	CPDAY11_DURANIUM_INIT_USERDATA*)
+		echo "[cpday11-userdata-init] Detected CPDAY11 first-flash sentinel on $REAL_DEV."
+		SHOULD_INIT=1
+		;;
+esac
+
+if [ "$SHOULD_INIT" -eq 0 ]; then
+	# Check if first 64 KiB are all zeros (e.g. after `fastboot erase userdata`)
+	NONZERO="$(dd if="$REAL_DEV" bs=4096 count=16 2>/dev/null | tr -d '\0' | wc -c)"
+	if [ "$NONZERO" -eq 0 ] && [ -z "$FSTYPE" ]; then
+		echo "[cpday11-userdata-init] Detected blank/erased userdata on $REAL_DEV."
+		SHOULD_INIT=1
+	fi
+fi
+
+if [ "$SHOULD_INIT" -eq 0 ]; then
+	echo "[cpday11-userdata-init] Refusing to overwrite non-empty non-LUKS userdata (type='${FSTYPE:-unknown}'). Flash userdata_init.img or run 'fastboot erase userdata' first." >&2
+	exit 0
+fi
+
+echo "[cpday11-userdata-init] Initializing fresh per-device LUKS2 + ext4 root on $REAL_DEV..."
+dd if=/dev/zero of="$REAL_DEV" bs=1M count=4 conv=fsync 2>/dev/null || true
+
+printf '\n' | cryptsetup luksFormat \
+	--batch-mode \
+	--type luks2 \
+	--sector-size 4096 \
+	--pbkdf pbkdf2 \
+	--pbkdf-force-iterations 1000 \
+	"$REAL_DEV"
+
+printf '\n' | cryptsetup open "$REAL_DEV" cpday11_init_root
+mkfs.ext4 -F -b 4096 -L duranium_root -E lazy_itable_init=1,lazy_journal_init=1 /dev/mapper/cpday11_init_root
+cryptsetup close cpday11_init_root
+
+udevadm trigger --action=change --sysname-match="$(basename "$REAL_DEV")" 2>/dev/null || true
+udevadm settle --timeout=15 2>/dev/null || true
+echo "[cpday11-userdata-init] Fresh LUKS2 + ext4 userdata ready!"

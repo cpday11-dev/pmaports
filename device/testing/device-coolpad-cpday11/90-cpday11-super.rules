@@ -1,0 +1,3 @@
+# Keep a stable /dev/cpday11-super symlink for the loop device backing UFS `super`
+# across switch-root so systemd-sysupdate can target Slot A/B inside `super`.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="loop[0-9]*", ENV{DEVTYPE}=="disk", ATTR{loop/backing_file}=="/dev/sd*", PROGRAM="/bin/sh -c 'test \"`readlink -f /dev/disk/by-partlabel/super 2>/dev/null`\" = \"`cat /sys%p/loop/backing_file 2>/dev/null`\"'", SYMLINK+="cpday11-super"

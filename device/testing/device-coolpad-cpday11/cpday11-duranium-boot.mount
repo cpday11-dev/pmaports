@@ -1,0 +1,13 @@
+[Unit]
+Description=Duranium EFI System Partition (inside UFS super)
+After=local-fs-pre.target
+Before=local-fs.target
+
+[Mount]
+What=LABEL=DURANIUMESP
+Where=/boot
+Type=vfat
+Options=umask=0077,shortname=winnt,noatime
+
+[Install]
+WantedBy=local-fs.target

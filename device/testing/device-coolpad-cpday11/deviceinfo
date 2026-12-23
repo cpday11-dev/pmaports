@@ -1,0 +1,36 @@
+# Reference: <https://postmarketos.org/deviceinfo>
+# Please use double quotes only. You can source this file in shell
+# scripts.
+
+deviceinfo_format_version="0"
+deviceinfo_name="Coolpad CPDAY11"
+deviceinfo_manufacturer="Coolpad"
+deviceinfo_codename="coolpad-cpday11"
+deviceinfo_year="2026"
+deviceinfo_dtb="mediatek/mt6789-coolpad-cpday11-dtimg"
+deviceinfo_arch="aarch64"
+
+# Device related
+deviceinfo_chassis="handset"
+deviceinfo_drm="true"
+deviceinfo_screen_width="720"
+deviceinfo_screen_height="1158"
+
+# Internal UFS storage uses 4096-byte logical sectors
+deviceinfo_rootfs_image_sector_size="4096"
+
+# Bootloader related (Stock MediaTek LK, Android Boot Header v4)
+# Load addresses match stock vendor_boot_a.img:
+#   page_size=0x1000, kernel=0x40000000, ramdisk=0x66f00000,
+#   tags=0x47c80000, dtb=0x47c80000
+deviceinfo_flash_method="fastboot"
+deviceinfo_generate_bootimg="true"
+deviceinfo_header_version="4"
+deviceinfo_flash_pagesize="4096"
+deviceinfo_bootimg_custom_args="--base 0x40000000 --kernel_offset 0x00000000 --ramdisk_offset 0x26f00000 --tags_offset 0x07c80000 --dtb_offset 0x07c80000 --os_version 16.0.0 --os_patch_level 2026-08"
+deviceinfo_flash_fastboot_partition_kernel="boot"
+deviceinfo_flash_fastboot_partition_vendor_boot="vendor_boot"
+deviceinfo_flash_fastboot_partition_dtbo="dtbo"
+deviceinfo_flash_fastboot_partition_vbmeta="vbmeta"
+deviceinfo_flash_fastboot_partition_rootfs="userdata"
+deviceinfo_flash_sparse="true"

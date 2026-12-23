@@ -1,0 +1,45 @@
+#!/bin/sh
+# First-boot display safeguard for Coolpad CPDAY11.
+# Ensures Plymouth has released DRM master, then checks if lcd_bias_pos is
+# already enabled. If panel_prepare timed out on cold boot (lcd_bias_pos
+# disabled), cycles fb0 blank 4 -> 0 (up to 3 attempts) until lcd_bias_pos
+# is enabled, before greetd / plasma-mobile starts.
+
+set -u
+
+bias_enabled() {
+	for r in /sys/class/regulator/regulator.*; do
+		[ -r "$r/name" ] || continue
+		if [ "$(cat "$r/name" 2>/dev/null)" = "lcd_bias_pos" ]; then
+			[ "$(cat "$r/state" 2>/dev/null)" = "enabled" ] && return 0
+			return 1
+		fi
+	done
+	return 0
+}
+
+if bias_enabled; then
+	exit 0
+fi
+
+# Ensure plymouth does not hold DRM master while cycling fb0/blank
+if command -v plymouth >/dev/null 2>&1; then
+	plymouth quit --wait 2>/dev/null || true
+fi
+
+for attempt in 1 2 3; do
+	if [ -w /sys/class/graphics/fb0/blank ]; then
+		echo "cpday11-display-init: attempt $attempt, cycling fb0 blank" >&2
+		echo 4 > /sys/class/graphics/fb0/blank 2>/dev/null || true
+		sleep 0.5
+		echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null || true
+		sleep 0.5
+	fi
+	if bias_enabled; then
+		echo "cpday11-display-init: display panel initialized on attempt $attempt" >&2
+		exit 0
+	fi
+done
+
+echo "cpday11-display-init: warning: lcd_bias_pos still disabled" >&2
+exit 0

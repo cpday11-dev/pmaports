@@ -1,0 +1,15 @@
+[Unit]
+Description=Mark active MediaTek A/B slot as boot-successful
+Documentation=https://source.android.com/docs/core/ota/ab
+DefaultDependencies=no
+After=local-fs.target systemd-udev-trigger.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/device-coolpad-cpday11/mark-boot-successful
+
+[Install]
+WantedBy=sysinit.target

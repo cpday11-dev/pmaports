@@ -1,0 +1,13 @@
+[Unit]
+Description=Coolpad CPDAY11 Automatic SIM APN Provisioner
+After=ModemManager.service NetworkManager.service
+Wants=ModemManager.service NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/device-coolpad-cpday11/cpday11-apn-autoprov
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
