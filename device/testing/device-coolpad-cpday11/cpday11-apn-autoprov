@@ -51,6 +51,7 @@ BUILTIN_FALLBACKS = [
 
 APNS_CONF_XML = "/usr/share/mobile-broadband-provider-info/apns-conf.xml"
 SERVICEPROVIDERS_XML = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
+LOGGED_EXISTING: set[tuple[str, str]] = set()
 
 
 def log(msg: str) -> None:
@@ -245,7 +246,10 @@ def provision_modem(modem_id: str, wait_attach: bool = True) -> bool:
         return False
 
     if has_existing_gsm_profile(iccid):
-        log(f"modem{modem_id}: GSM profile already configured for SIM {iccid or imsi}")
+        sim_key = (modem_id, iccid or imsi)
+        if sim_key not in LOGGED_EXISTING:
+            LOGGED_EXISTING.add(sim_key)
+            log(f"modem{modem_id}: GSM profile already configured for SIM {iccid or imsi}")
         return True
 
     op_code = str(props.get("operator-code", "")).strip()

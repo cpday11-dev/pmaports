@@ -1,7 +1,7 @@
 # Maintainer: cpday11-dev <dev@cpday11-dev.github.io>
 pkgname=nura-oobe
 pkgver=1.0.0
-pkgrel=1
+pkgrel=3
 pkgdesc="Custom touch-first Chinese/English Out-Of-Box Experience (OOBE) for Nura Duranium"
 url="https://github.com/cpday11-dev/nura-oobe"
 arch="aarch64 x86_64"
@@ -22,7 +22,7 @@ makedepends="
 	qt6-qtsvg-dev
 	samurai
 "
-_commit="b15a4f4946d209c2d32f3f03891fdec8027a919f"
+_commit="5e3cbaed561fc2da4c05e2e72faa12dce578a6fe"
 source="
 	nura-oobe-$_commit.tar.gz::https://github.com/cpday11-dev/nura-oobe/archive/$_commit.tar.gz
 "
@@ -49,5 +49,5 @@ package() {
 }
 
 sha512sums="
-8e21ac0247b234dde0507d73dcf11eddfa180c266c038825016d0614df3add5411b5dfe24fa68cc899e28c436fba3c31ecf6af4fb4e4b3f5f07ce471cdd24794  nura-oobe-b15a4f4946d209c2d32f3f03891fdec8027a919f.tar.gz
+4634c470476e3bfbc9582b019284e4242e1493477fc247207336edcdd764fa65336888f769edca78e55970696a19942b01b9191dceffb7f6b0e55234de575dd9  nura-oobe-5e3cbaed561fc2da4c05e2e72faa12dce578a6fe.tar.gz
 "

@@ -1,0 +1,96 @@
+# Forked from Alpine using cpday11-dev/plasma-nm (branch cpday11-6.8.4)
+# Fixes kcm_mobile_wifi rfkill toggle storm, kcm_cellularnetwork switch, and unmanaged Wi-Fi scan/hotspot
+# group=kde-plasma
+maintainer="team/kde <bribbers@disroot.org>"
+pkgname=plasma-nm
+_pkgver=6.8.4
+_commit="cfc2978a6c498a5f58336a5b3c3973ed640bb8d4"
+pkgver=9999$_pkgver
+pkgrel=0
+pkgdesc="Plasma applet written in QML for managing network connections"
+# armhf blocked by qt6-qtdeclarative
+arch="all !armhf"
+url="https://kde.org/plasma-desktop/"
+license="(LGPL-2.1-only OR LGPL-3.0-only) AND LGPL-2.0-or-later"
+options="!check"
+depends="
+	kirigami
+	kirigami-addons
+	networkmanager
+	"
+makedepends="
+	extra-cmake-modules
+	kcmutils-dev
+	kcompletion-dev
+	kconfigwidgets-dev
+	kcoreaddons-dev
+	kdbusaddons-dev
+	kdeclarative-dev
+	ki18n-dev
+	kiconthemes-dev
+	kio-dev
+	kirigami-addons-dev
+	knotifications-dev
+	kservice-dev
+	ksvg-dev
+	kwallet-dev
+	kwidgetsaddons-dev
+	kwindowsystem-dev
+	libplasma-dev
+	mobile-broadband-provider-info
+	modemmanager-qt-dev
+	networkmanager-qt-dev
+	prison-dev
+	qca-qt6-dev
+	qcoro-dev
+	qt6-qtbase-dev
+	qt6-qtdeclarative-dev
+	qt6-qtdeclarative-private-dev
+	qtkeychain-dev
+	samurai
+	solid-dev
+	"
+checkdepends="xwayland-run"
+# openconnect VPN plugin
+case "$CARCH" in
+	s390x|riscv64|loongarch64) ;; # missing qt6-qtwebengine-dev
+	x86|armv7) ;; # missing Qt6WebEngineWidgetsConfig.cmake
+	*) makedepends="$makedepends qt6-qtwebengine-dev openconnect-dev";;
+esac
+
+_rel=stable
+
+subpackages="$pkgname-lang"
+_repo_url="https://github.com/cpday11-dev/plasma-nm.git"
+source="plasma-nm-$_commit.tar.gz::https://github.com/cpday11-dev/plasma-nm/archive/$_commit.tar.gz
+	"
+builddir="$srcdir/$pkgname-$_commit"
+
+build() {
+	cmake -B build -G Ninja \
+		-DCMAKE_BUILD_TYPE=RelWithDebInfo \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-DCMAKE_INSTALL_LIBDIR=lib
+	cmake --build build
+}
+
+check() {
+	# smoketests fail to find their own QML modules
+	wlheadless-run -- ctest --test-dir build -E "mobileproviderstest|kcm_(cellular_network|mobile_(hotspot|wifi|wired))_smoketest"
+}
+
+package() {
+	DESTDIR="$pkgdir" cmake --install build
+}
+
+mobile() {
+	pkgdesc="$pkgdesc (mobile KCM's)"
+	depends="$depends $pkgname"
+
+	amove usr/share/kpackage
+	amove usr/lib/qt6/plugins/kcms
+}
+
+sha512sums="
+326340c1de5d0e34cabba83deb806a43808924e51d7597ac0bb494a653d58f5ce0a1c26034618588b84c8a4e12419b1e146090423c0bfab5a43a32a199c4102e  plasma-nm-cfc2978a6c498a5f58336a5b3c3973ed640bb8d4.tar.gz
+"

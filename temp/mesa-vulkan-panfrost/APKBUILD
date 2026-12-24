@@ -1,0 +1,111 @@
+# Forked/standalone PanVK Vulkan ICD with Mali Valhall v9 (JM / Mali-G57) support
+# Overrides Alpine's mesa-vulkan-panfrost (which omits arch 9 from PanVK) without
+# replacing Alpine's mesa Gallium/EGL/GLES packages.
+maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
+pkgname=mesa-vulkan-panfrost
+_commit="3e6cd9b5d4591bfe6d699943dd73b1c086456fbe"
+pkgver=999927.0.0_git20261216
+pkgrel=0
+pkgdesc="Mesa PanVK Vulkan API driver for Arm Mali (with Valhall v9 JM / Mali-G57 support)"
+url="https://github.com/cpday11-dev/mali-panvk"
+arch="aarch64"
+license="MIT AND SGI-B-2.0 AND BSL-1.0"
+options="!check"
+depends="mesa"
+_llvmver=23
+makedepends="
+	bison
+	clang$_llvmver-dev
+	elfutils-dev
+	eudev-dev
+	expat-dev
+	flex
+	glslang-dev
+	libclc-dev~$_llvmver
+	libdisplay-info-dev
+	libdrm-dev
+	libx11-dev
+	libxcb-dev
+	libxfixes-dev
+	libxrandr-dev
+	libxshmfence-dev
+	llvm$_llvmver-dev
+	meson
+	py3-cparser
+	py3-mako
+	py3-packaging
+	py3-yaml
+	python3
+	spirv-llvm-translator-dev
+	spirv-tools-dev
+	vulkan-loader-dev
+	wayland-dev
+	wayland-protocols
+	xorgproto
+	zlib-dev
+	zstd-dev
+	"
+source="
+	mali-panvk-$_commit.tar.gz::https://github.com/cpday11-dev/mali-panvk/archive/$_commit.tar.gz
+	"
+builddir="$srcdir/mali-panvk-$_commit"
+
+build() {
+	export PATH="$PATH:/usr/lib/llvm$_llvmver/bin"
+	export CC=clang
+	export CXX=clang++
+	export CFLAGS="$CFLAGS -O2 -g1"
+	export CXXFLAGS="$CXXFLAGS -O2 -g1"
+	export CPPFLAGS="$CPPFLAGS -O2 -g1"
+
+	abuild-meson \
+		-Db_ndebug=true \
+		-Db_lto=false \
+		-Dallow-kcmp=enabled \
+		-Dexpat=enabled \
+		-Dshader-cache=enabled \
+		-Dxlib-lease=enabled \
+		-Dxmlconfig=enabled \
+		-Dzstd=enabled \
+		-Dbackend_max_links=2 \
+		-Dbuild-tests=false \
+		-Dgallium-drivers= \
+		-Dvulkan-drivers=panfrost \
+		-Dvulkan-layers= \
+		-Dplatforms=x11,wayland \
+		-Dllvm=enabled \
+		-Dshared-llvm=enabled \
+		-Dmesa-clc=enabled \
+		-Dprecomp-compiler=enabled \
+		-Dpanfrost-rust=false \
+		-Dgbm=disabled \
+		-Dglx=disabled \
+		-Dopengl=false \
+		-Dgles1=disabled \
+		-Dgles2=disabled \
+		-Degl=disabled \
+		-Dgallium-rusticl=false \
+		-Dgallium-va=disabled \
+		-Dvideo-codecs= \
+		-Dtools= \
+		-Dperfetto=false \
+		-Dvalgrind=disabled \
+		-Dlibunwind=disabled \
+		-Dlmsensors=disabled \
+		. output
+
+	meson configure --no-pager output
+	meson compile -C output
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install --no-rebuild -C output
+
+	# Keep only the PanVK Vulkan ICD library and manifest so we never conflict
+	# with Alpine's mesa package (e.g. /usr/share/drirc.d/00-mesa-defaults.conf).
+	rm -rf "$pkgdir"/usr/share/drirc.d
+}
+
+sha512sums="
+deb9935797c80cb030c3e6ba7d0637c12eb8c17545f90faa9d6cec8b8be53f591ec2ee3a3ffd6930df3285bf02e01602f8b139db97f0e6ce15152d3ec0188c9f  mali-panvk-3e6cd9b5d4591bfe6d699943dd73b1c086456fbe.tar.gz
+"

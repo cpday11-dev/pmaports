@@ -2,3 +2,6 @@
 vibrationsEnabled=true
 vibrationDuration=50
 statusBarScaleFactor=1.25
+
+[InitialStart]
+wizardRun=true
