@@ -3,7 +3,7 @@ maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=device-coolpad-cpday11
 pkgdesc="Coolpad CPDAY11"
 pkgver=1
-pkgrel=28
+pkgrel=30
 url="https://github.com/cpday11-dev/docs"
 license="MIT"
 arch="aarch64"
@@ -56,7 +56,6 @@ source="
 	cpday11-apn-autoprov
 	cpday11-apn-autoprov.service
 	cpday11-connsys-fw.tar.xz
-	cpday11-connsys-init
 	cpday11-disable-repart.conf
 	cpday11-display-init
 	cpday11-display-init.service
@@ -76,17 +75,17 @@ source="
 	cpday11-userdata-init.service
 	deviceinfo
 	feedbackd-coolpad-cpday11.json
+	keepassxc.ini
 	kernel-cmdline.conf
 	kwinoutputconfig.json
 	libcamera-configuration.yaml
 	libcamera-softisp-ov8856.yaml
 	libcamera-softisp-sc5000cs.yaml
 	mark-boot-successful
+	mimeapps.list
 	modules-initfs
-	mtk-connsys.service
 	mtk-imsd.py
 	mtk-imsd.service
-	mtk-wmt-init.c
 	mtk_volte_rtp.c
 	plasma-mobile-device-preset.conf
 	plasma-mobile-locale.conf
@@ -123,10 +122,6 @@ build() {
 		--os_patch_level 2026-08 \
 		--ramdisk "$builddir/empty-ramdisk.cpio.gz" \
 		-o "$builddir/init_boot.img"
-
-	# Native MT6789 CONNSYS WMT/Wi-Fi/Bluetooth initializer
-	${CC:-cc} -O2 -Wall -Wextra \
-		-o "$builddir/mtk-wmt-init" "$srcdir/mtk-wmt-init.c"
 
 	# Native MT6789 CCCI modem daemons (FS, RPC, CS audio bridge, VoLTE RTP)
 	${CC:-cc} -O2 -Wall -Wextra \
@@ -185,6 +180,10 @@ package() {
 		-t "$pkgdir/etc/xdg/"
 	install -Dm644 "$srcdir/kwinoutputconfig.json" \
 		-t "$pkgdir/etc/xdg/"
+	install -Dm644 "$srcdir/mimeapps.list" \
+		-t "$pkgdir/etc/xdg/"
+	install -Dm644 "$srcdir/keepassxc.ini" \
+		"$pkgdir/etc/skel/.config/keepassxc/keepassxc.ini"
 	install -Dm644 "$srcdir/plasma-mobile-device-preset.conf" \
 		"$pkgdir/usr/share/plasma-mobile-device-presets/coolpad,cpday11.conf"
 
@@ -211,15 +210,14 @@ package() {
 	install -Dm644 "$srcdir/50-mt6789-latency.conf" \
 		"$pkgdir/usr/share/pipewire/pipewire-pulse.conf.d/50-mt6789-latency.conf"
 
-	# MT6789 CONNSYS Wi-Fi & Bluetooth firmware, initializer, and systemd service
+	# MT6789 in-tree CONNSYS Wi-Fi & Bluetooth firmware + per-device RO nvdata NVRAM symlinks
 	install -Dm644 "$srcdir"/connsys-fw/* \
 		-t "$pkgdir/usr/lib/firmware/"
-	install -Dm755 "$builddir/mtk-wmt-init" \
-		"$pkgdir/usr/lib/$pkgname/mtk-wmt-init"
-	install -Dm755 "$srcdir/cpday11-connsys-init" \
-		"$pkgdir/usr/lib/$pkgname/cpday11-connsys-init"
-	install -Dm644 "$srcdir/mtk-connsys.service" \
-		-t "$pkgdir/usr/lib/systemd/system/"
+	mkdir -p "$pkgdir/usr/lib/firmware/mediatek/mt6789"
+	ln -sf /run/ccci_fs/.lower/nvdata/APCFG/APRDEB/WIFI \
+		"$pkgdir/usr/lib/firmware/mediatek/mt6789/WIFI"
+	ln -sf /run/ccci_fs/.lower/nvdata/APCFG/APRDEB/BT_Addr \
+		"$pkgdir/usr/lib/firmware/mediatek/mt6789/BT_Addr"
 	install -Dm644 "$srcdir/15-mtk-wifi.conf" \
 		"$pkgdir/etc/NetworkManager/conf.d/15-mtk-wifi.conf"
 	install -Dm644 "$srcdir/99-cpday11-usb-mac.conf" \
@@ -275,13 +273,20 @@ duranium() {
 	install_if="$pkgname=$pkgver-r$pkgrel postmarketos-duranium"
 	depends="
 		aardvark-dns
+		cable-uhid-bridge
 		conmon
 		crun
 		curl
 		distrobox
+		fido2
+		firefox
 		fuse-overlayfs
+		keepassxc
+		keepassxc-browser
+		keepassxc-firefox-manifest
 		konsole
 		losetup
+		mobile-config-firefox
 		netavark
 		nura-oobe
 		partx
@@ -339,7 +344,7 @@ sha512sums="
 c891b5ecbd4d16574b7e18507470958ffb7d745fc51ddf7c702fa9395cf4bf26cf3ada6e956728fe9410c1c260870cbcfadd9d7652c56deffc42646fa703ec62  50-mt6789-alsa.conf
 301588782511bb48d99c953db1773df523cbdfa7095dcb25dbc306d0d89c715fcbc36e961aae89e256cbe66efeb2797cb7d583b4aaf70300a6adcfd7e44ee9fe  50-mt6789-latency.conf
 5a4cac488ac072f49ca7ec380617d823cbf454c02dc28fd6d30920adc77eb5e6f348a713196c76b3f4b446b10328786882b3a9963c1cd3aa4651ebe4aabb493f  50-mt6789.pa
-fd108d27762f7cea7e524a1b94b8d173bb29e37ed083d081cc05bb8beb844a40d5be2f2aa38fd649203b8a2ba61aa0e7fb8c300107ee9ff40b2cefa414419106  80-device-coolpad-cpday11.preset
+c189d3dd33cefc70f5fb524c3de8dccc48310f307470860197860edd95626ac93291278fa6d087c28cd7f7725fe331ed80acd9a592b3c26ae53ebc34e5b9cd4e  80-device-coolpad-cpday11.preset
 af49430e25a806c0a570717a228a6d833a755eab64254ec61e582e32e8209152543591ec82d53d1bda35575e278b45596eec9085efa3ed1e77e50e2d6c9cffa1  85-device-coolpad-cpday11-duranium-initrd.preset
 2fa240009086c2e055638324d72fde0f0287174c0e89edb830d42024b1d7bb68cf8ad31ce17b5d63f65fee82d9041132d168662eac456c70503b839400af9f34  85-device-coolpad-cpday11-duranium.preset
 4c70e11f6637dc702d1544bc2bc2aa2395dec3b34a6ed2fb9c22ea9200855b0fab1690d0df0139dc1b459110456ab61bdf9dcb9f781158f7533259193169cfb3  90-cpday11-super.rules
@@ -347,14 +352,13 @@ af49430e25a806c0a570717a228a6d833a755eab64254ec61e582e32e8209152543591ec82d53d1b
 7b21c12b7c1814a3b984d4d7e274702b7527e4d00e9e5e42e1124eb17560534098a850fa5c3b0b95fdca5bedd6697df9c999e7754cfeb0e07c33d8c16ec6ab3c  ModemManager-mtk-ccci.conf
 022050099f56e7cff47e96115b0b6c05bd749fb73f2f646be4e5ba99526331516130ee6bc77f3e6789559e802671e6e610bf0419e3d52d47bde3c0c490b4a6f2  aw88395_acf.bin
 ece812f76d3080c248bb7f2460d7237188a165a8007e2cf913e32d38e4b4959246599e230abd6fc19845a74ee3c69f7935010b2a102c7a4ba9a75bc6fc8e2308  ccci-audd.service
-4912f636480b594e30b277f5e60dc2d1db89e5d4ac2edc96ddd14fe64cf3d087ee956fd5f67b40b7db9b97a1721fe9e5b5387f362528f362a3165e52f9da359a  ccci-fsd.service
+425797f122e00b4cd97a9bc228d7bc5e0bfa28d95e37806b3a174a23811fcd9e950842fbe06a72ce8f69e9ba768b3db235bdfbf51fe7d12c5a306e5b3ec9f605  ccci-fsd.service
 fc05dba544fe875bc1ece65046f218605b4813cfc5ce57823950ee356496705143527e709b93e06fea7ef9e2682e0c64d30a30f405cf1bc400986a5f09e6359e  ccci_audd.c
 5e3d50ecbe81584403a1e4a7b3acaae78e7b40c71cd5eff2a1999f56c4802fb6e58a4af1103d090d3e75a5f8a801e67014db57ce3f11c11720dbf5750e7c6577  ccci_fsd.c
 a0296edafef577e1f1ea30c0d0405d7be25e48301fe281be97ebceccc1cf99060029a34465f7c0e9bbb1e23a05fcfea6b1c470d0e7930edbec4724c9cf1377af  ccci_rpcd.c
 eea3bd47b680eb507771ba5c562a635b864fe9c3c774b029ee27d35b137ca0a9cd0e6dcb82da2f92411bce1712b6c1e63d22d1f801a5e02d79617d6ebdda720b  cpday11-apn-autoprov
 e509b2f35c3a748c3b1314d453776243e2090042a39a29a0b626ab24b138f1cdb43b5b0fc28ff2a459c1c05f2329553c5c9da61629152048cc502c00b348ede8  cpday11-apn-autoprov.service
 7ebf6e936b30d31264a1f7756ceab7cd1573c41eab47b7066a304001ce40672257dd41645710ddbf4922dc1ac77914489ea0a4a637f68ffb4efe1ae22b7f3acb  cpday11-connsys-fw.tar.xz
-04bf9610ac9fe5a480c718eaad6080a39327d4bb83ffdc1b5c27f33524750c98e7cdb98ac363bf2b5df069cbf3b17f2c20670371db4c76627c7bbe42c12ba44d  cpday11-connsys-init
 228109cd92d084dafe92d704a4174f561a6e90951809525c97c4ec34d8da9059f2eccf968faa2edf73bdeb3bfd399d90b5dc843f6dfc92898a9f75497cfb6814  cpday11-disable-repart.conf
 3c24dc027acf17dd741abe6d5d1f0d838fc1934755c82670c1b74d1f2646594d3db83854f11132ad7068594fadb231cc470fcd005cf5bcaa2f6ddfc5342b2b83  cpday11-display-init
 11ba4602b1676b2c7cbb7ed0ddc1c3465e1995fac38c2cfabd2fe1db7762e9a0f41c6349136fbf6f37989934428bc9bd63afca01869773818ca725dbc0642948  cpday11-display-init.service
@@ -374,17 +378,17 @@ e5deadeee0e1524861461cc5041932e5228dbc1152a8acf610de7c4980d85311e936dadc89188632
 2b4090bf839ad92f40b20a62ffbb0cdacca85711dbe8a46030c004f7728363360dadf9db43427e74e2d0e55582af0147c79c6305c97f62bdf30d918baf6c4295  cpday11-userdata-init.service
 f4121f96428338f7f4e8de762ff1bcdc24fef1b5c9682bd1e5fa7599d9cf99caa6d341c30996d357d9edffbd353c66a7138bc43e187283ae7c345e9f0a5620c2  deviceinfo
 a5627af1912c3479040d42fcf594bbde6102c3184942220fae563ecd2a6c34636ce9d94fc4a0a59ab270d7f81f1f68faa87a3b438e9b149e522504902a00073e  feedbackd-coolpad-cpday11.json
+0ae66fa9011a5cbdefbb6686386fc2bf8514930791f97c6ca76ff09bf866f3748e5ddc2a4ba9ec01ee57514b5b3931494e25dd846b9e33380d5feb5f870a732a  keepassxc.ini
 650cf70c21e4cdc463d9243fca33380bbe7cb0864905b778f0ae1a617e463a4359960474e59434e900156b28c121e1af2afea5e4768f1e7adabcb2d99bb7ee26  kernel-cmdline.conf
 912db6f58871e0c9fd513e05202ae700f6301c9bd42c9c7eff6fba360c50d3e7a4b33565108d1d8eaceae1a7a67a4a7448d1abfb92b92a729b38e7ded29e54e7  kwinoutputconfig.json
 0b1b1ae8e08bb9077ae845a0bf527551a57a4bb443ffeabb4c43e9a9402463d9a96d85bc188d74119cd2bf5f8f7b0dce647953c079d58c62d11aec19c7f00361  libcamera-configuration.yaml
 2ee566653b17d565d2c0de67cbe6ebad25df5aac6051cad78e6bae52016fa2ca0247e964d735ac776b3e0bd447ead9c4fcb26cd7629228cdba3ceb91b46f378f  libcamera-softisp-ov8856.yaml
 2ee566653b17d565d2c0de67cbe6ebad25df5aac6051cad78e6bae52016fa2ca0247e964d735ac776b3e0bd447ead9c4fcb26cd7629228cdba3ceb91b46f378f  libcamera-softisp-sc5000cs.yaml
 4f12161b72cc497d1d661583972edee788df313aadf826128956c87e5b68f91139ab9721501d619ea553f9b26c0fdab8b90826bb28cd57d530c859c50fe639a7  mark-boot-successful
+de4cbe8c746cf7e03da6bf0a4efbc48b431a16b697b8a89c5d777c6e3652c18cff2aa1440f792fb02043f4b527e564bd4482145a968c0ad7ab5fc2ba6753ed47  mimeapps.list
 1baa96b16d8bfe89e31f00f890f49fa1d5e414e53de0a447555d7d7a7a37d46a4f4ed01024c3a4fba4a9121ad1096813e1d2e5e99b70e459101702bcf42d7f56  modules-initfs
-91487edddfaea8bc15cac8f3590d9a358552a3d10e6b2583d61ca630c8e05dc11adefc4784c93663ad5de56698e4d68c2db713b4fb76d3fdecfda4e755222273  mtk-connsys.service
 ea7e4efa5798c8dbb2b328aa729f12286c9f3a2b6ae7aed6a3fa3898252364063f80632ed137e76275097dba08b6260e9dfb17f84e6173b46ea6312029904fb4  mtk-imsd.py
 1c1883084b9964ba190ee2958b503334b281370181d1deef956b3b014da80ec2bd305510ae8c5aea7ad017bc7271bf3168918e8208e9d7bd3026b79af085b36e  mtk-imsd.service
-7c2ea739a1a59035c2d4aaf33c36eaca91bc3e05a08ceae73fd2762ff4f007d1d8cc3e4e877c266a330fcd9bfca393d6902565b041dc2971664759aa5101ddf5  mtk-wmt-init.c
 677acac46885e837c0290c089c2459e652f94084efe8be3c0129271ed8188594df3e3d633e36fe3e4a2d004a79669ef10065c7635da0ead92d25010f89e795c4  mtk_volte_rtp.c
 8ed0679b45b576bad55972cf5f073bb2a076cab3ce5ab253857effd40a8f73520126a10cc9cc5e28806e39058783e71ce264dee716bf0e35c13f9147e7eb3620  plasma-mobile-device-preset.conf
 4bbdca658c79e012bf1e745e174a0caa379833774c6947aa5b9ba9b67c84ccdaec3746fc96e2738735e9fdfd245512627be2a28d69be518f64dc68ffb1f7b78a  plasma-mobile-locale.conf

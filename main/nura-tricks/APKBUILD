@@ -1,7 +1,7 @@
 # Maintainer: cpday11-dev <dev@cpday11-dev.github.io>
 pkgname=nura-tricks
 pkgver=1.1.0
-pkgrel=0
+pkgrel=1
 pkgdesc="Nura Tricks Kirigami app for container China mirror switch, AI apps, and native ARM64 Steam"
 url="https://github.com/cpday11-dev/nura-tricks"
 arch="aarch64 x86_64"
@@ -29,6 +29,7 @@ makedepends="
 _commit="a1c703835751c3b6cbb0fe47386434cd56f003e9"
 source="
 	nura-tricks-$_commit.tar.gz::https://github.com/cpday11-dev/nura-tricks/archive/$_commit.tar.gz
+	0001-sync-ubuntu-glibc-panvk-v9-for-steam-dxvk.patch
 "
 builddir="$srcdir/nura-tricks-$_commit"
 
@@ -77,4 +78,5 @@ package() {
 
 sha512sums="
 b495b5c9ad08502d0093af619dc2678ddd084507989a72a2c8eb8a84e78ba3545fc9c7b49441facc18c12819895fc31bdf9e9d09e0d879dade340f1ddffc43fa  nura-tricks-a1c703835751c3b6cbb0fe47386434cd56f003e9.tar.gz
+b9d279f1e03510fb0ae65e8bc479fb9a8d51b182e742218dd766fb7e16b06e1c9c10fe43452a6913227ac243ace0fbab0a4126000424cab513ec438e696e790e  0001-sync-ubuntu-glibc-panvk-v9-for-steam-dxvk.patch
 "

@@ -1,0 +1,86 @@
+# Maintainer: cpday11-dev <dev@cpday11-dev.github.io>
+pkgname=cable-uhid-bridge
+pkgver=0.1.3
+pkgrel=0
+pkgdesc="Linux virtual USB FIDO2/WebAuthn token bridge for mobile passkeys via caBLE v2 (QR code)"
+url="https://github.com/baseman70/cable-uhid-bridge"
+arch="aarch64 x86_64"
+license="MIT OR Apache-2.0"
+depends="
+	bluez
+	libxkbcommon
+	mesa-egl
+	mesa-gl
+	wayland-libs-client
+	wayland-libs-egl
+"
+makedepends="
+	cargo
+	cargo-auditable
+	clang
+	clang-dev
+	clang-libclang
+	dbus-dev
+	libxkbcommon-dev
+	linux-headers
+	mesa-dev
+	openssl-dev
+	pkgconf
+	wayland-dev
+"
+subpackages="$pkgname-systemd:systemd_subpkg:noarch"
+source="
+	$pkgname-$pkgver.tar.gz::https://github.com/baseman70/cable-uhid-bridge/archive/refs/tags/v$pkgver.tar.gz
+	80-cable-uhid-bridge.preset
+"
+# net: cargo fetch downloads crate dependencies locked in Cargo.lock
+# !check: skip running tests under QEMU user-mode emulation
+options="!check net"
+
+prepare() {
+	default_prepare
+
+	cargo fetch --locked
+}
+
+build() {
+	export LIBCLANG_PATH=/usr/lib
+	cargo auditable build --frozen --release
+}
+
+package() {
+	install -Dm755 target/release/cable-uhid-bridge \
+		"$pkgdir/usr/bin/cable-uhid-bridge"
+
+	install -Dm644 contrib/70-uhid.rules \
+		"$pkgdir/usr/lib/udev/rules.d/70-uhid.rules"
+	install -Dm644 contrib/uhid.conf \
+		"$pkgdir/usr/lib/modules-load.d/uhid.conf"
+
+	install -Dm644 contrib/cable-uhid-bridge.service \
+		"$pkgdir/usr/lib/systemd/user/cable-uhid-bridge.service"
+	sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/cable-uhid-bridge|' \
+		"$pkgdir/usr/lib/systemd/user/cable-uhid-bridge.service"
+
+	install -Dm644 "$srcdir/80-cable-uhid-bridge.preset" \
+		"$pkgdir/usr/lib/systemd/user-preset/80-cable-uhid-bridge.preset"
+
+	install -Dm644 LICENSE-MIT \
+		"$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+	install -Dm644 LICENSE-APACHE \
+		"$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}
+
+systemd_subpkg() {
+	pkgdesc="$pkgdesc (systemd user service)"
+	install_if="$pkgname=$pkgver-r$pkgrel systemd"
+	depends=""
+
+	amove usr/lib/systemd/user
+	amove usr/lib/systemd/user-preset
+}
+
+sha512sums="
+5e1b561614c6e5f3d53b3d2848e7740274b88293c93f0dffb44d9ae37ce06db3beadd044ae28323af52c4f57c6c02dd1a592345572f17d0d6d8f6c4ed9b5ceff  cable-uhid-bridge-0.1.3.tar.gz
+ee35b0d4091933b415931c6d17f770be0fd23a5b3f926c16672c99dfd7d0652937e8070255c5e9648d07f5b7b605a1760266a02ba45792e88b7dffe82ae4af89  80-cable-uhid-bridge.preset
+"

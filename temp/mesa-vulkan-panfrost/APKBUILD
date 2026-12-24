@@ -5,7 +5,7 @@ maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=mesa-vulkan-panfrost
 _commit="3e6cd9b5d4591bfe6d699943dd73b1c086456fbe"
 pkgver=999927.0.0_git20261216
-pkgrel=0
+pkgrel=7
 pkgdesc="Mesa PanVK Vulkan API driver for Arm Mali (with Valhall v9 JM / Mali-G57 support)"
 url="https://github.com/cpday11-dev/mali-panvk"
 arch="aarch64"
@@ -47,6 +47,7 @@ makedepends="
 	"
 source="
 	mali-panvk-$_commit.tar.gz::https://github.com/cpday11-dev/mali-panvk/archive/$_commit.tar.gz
+	0001-panvk-fix-v9-multiview-gs-layer-clock-timestamps.patch
 	"
 builddir="$srcdir/mali-panvk-$_commit"
 
@@ -108,4 +109,5 @@ package() {
 
 sha512sums="
 deb9935797c80cb030c3e6ba7d0637c12eb8c17545f90faa9d6cec8b8be53f591ec2ee3a3ffd6930df3285bf02e01602f8b139db97f0e6ce15152d3ec0188c9f  mali-panvk-3e6cd9b5d4591bfe6d699943dd73b1c086456fbe.tar.gz
+975fe75ea01a93118745bdc1e533a71fd0dd78f7abf23504a43afea3cabcd4d6c38b785add6b064db8597a0049af0ca9289360b890ce6a1a3aa4d794c33411c6  0001-panvk-fix-v9-multiview-gs-layer-clock-timestamps.patch
 "

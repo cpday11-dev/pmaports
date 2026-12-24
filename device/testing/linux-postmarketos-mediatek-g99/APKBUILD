@@ -2,7 +2,7 @@
 maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=linux-postmarketos-mediatek-g99
 pkgver=7.4
-pkgrel=9
+pkgrel=12
 pkgdesc="Mainline Linux 7.4 kernel for MediaTek MT6789/MT8781 (Helio G99) devices"
 arch="aarch64"
 _carch="arm64"
@@ -30,13 +30,11 @@ makedepends="
 	zstd
 "
 
-_commit="8128ac6a6e5272fd012350d6d610b1b1279fac19"
-_connsys_commit="33314746dce310e3a20ec8273d8037510a6fbb3c"
+_commit="c735927d82c3de3172ecb6f4d312fc207d1c1669"
 _config="config-$_flavor.$arch"
 
 source="
 	linux-$_commit.tar.gz::https://github.com/cpday11-dev/linux/archive/$_commit.tar.gz
-	mt6789-connsys-$_connsys_commit.tar.gz::https://github.com/cpday11-dev/mt6789-connsys/archive/$_connsys_commit.tar.gz
 	$_config
 "
 
@@ -53,11 +51,6 @@ build() {
 	make ARCH="$_carch" LLVM=1 DTC_FLAGS="-@" \
 		KBUILD_BUILD_VERSION="$((pkgrel + 1))-$_flavor" \
 		Image vmlinuz.efi modules dtbs
-
-	# Build out-of-tree MediaTek MT6789 CONNSYS Wi-Fi & Bluetooth modules
-	make -C "$builddir" M="$srcdir/mt6789-connsys-$_connsys_commit" \
-		ARCH="$_carch" LLVM=1 \
-		modules
 
 	# Compress ARM64 Image using legacy LZ4 matching stock MediaTek LK boot_a.img
 	lz4 -l -9 --favor-decSpeed -f \
@@ -80,13 +73,6 @@ package() {
 		INSTALL_MOD_PATH="$pkgdir/usr" \
 		INSTALL_MOD_STRIP=1 \
 		INSTALL_DTBS_PATH="$pkgdir/boot/dtbs"
-	make -C "$builddir" M="$srcdir/mt6789-connsys-$_connsys_commit" \
-		ARCH="$_carch" \
-		LLVM=1 \
-		INSTALL_MOD_PATH="$pkgdir/usr" \
-		INSTALL_MOD_DIR="extra/mtk-connsys" \
-		INSTALL_MOD_STRIP=1 \
-		modules_install
 	rm -f "$pkgdir"/usr/lib/modules/*/build "$pkgdir"/usr/lib/modules/*/source
 
 	# Stock MediaTek LK on Coolpad CPDAY11 requires vendor_boot's DTB blob to
@@ -110,7 +96,6 @@ open(sys.argv[2], "wb").write(hdr + ent + dtb)
 }
 
 sha512sums="
-41bc986683ad8eebf9506d4a27ed0c320a261db5d151a09d085cc045f793ca44919b8dc65b725ab99131916c8b014fc15f517f3a4ff8d9832ce86f5f86de5750  linux-8128ac6a6e5272fd012350d6d610b1b1279fac19.tar.gz
-9cfdad205ca188f28492a6b9a71ee17c8c9af35e798a1baa42801df17b340efb7d780f5cc565fa4a36c161a52d8f774ef48968634379655c6320deddeef6001c  mt6789-connsys-33314746dce310e3a20ec8273d8037510a6fbb3c.tar.gz
-4c0b7be422210ed9bbc0d79e9263fc557dde92a28dbc041adbb27245004bcc4bf4d010413a703ea87a9fc966158cd2d75d9f27e4d029c75750bd638d6b373ee2  config-postmarketos-mediatek-g99.aarch64
+5ba9e65c7da2dee279bb69f6a344fe5e8b0d968620555bee52b718acdf0d9a5859ddf5cbee129a44c97c85a1e02c0bd6527d8ee45b95f9fcadbc1bfdcfa1cb6c  linux-c735927d82c3de3172ecb6f4d312fc207d1c1669.tar.gz
+77155614468b13585a38cb6f48c8f5081463696c2bc2b6bbb7d8b8c7207dd9b48ca58bff0ddd5b1022a987431ea85ed182aeb34d6f4ca61c2432d0fd343be80e  config-postmarketos-mediatek-g99.aarch64
 "

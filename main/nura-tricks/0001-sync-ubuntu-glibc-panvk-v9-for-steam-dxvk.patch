@@ -1,0 +1,284 @@
+diff --git a/apps.json b/apps.json
+index aac1469..ce61220 100644
+--- a/apps.json
++++ b/apps.json
+@@ -14,6 +14,8 @@
+       "dbus-x11",
+       "libgl1",
+       "libegl1",
++      "libvulkan1",
++      "libwayland-client0",
+       "mesa-vulkan-drivers",
+       "libgtk-3-0",
+       "libnss3",
+@@ -153,17 +155,23 @@
+         "libgl1",
+         "libegl1",
+         "libvulkan1",
++        "libwayland-client0",
+         "mesa-vulkan-drivers",
++        "vulkan-tools",
+         "zenity",
+         "libvpx9",
+         "libcurl4t64",
+         "libfreetype6",
+         "libfontconfig1",
+         "libdbus-1-3",
++        "libx11-xcb1",
+         "libxcb1",
+         "libxcb-dri3-0",
+         "libxcb-present0",
++        "libxcb-randr0",
++        "libxcb-shm0",
+         "libxcb-sync1",
++        "libxcb-xfixes0",
+         "libxshmfence1",
+         "libdrm2",
+         "libgbm1",
+diff --git a/nura-tricks-manager b/nura-tricks-manager
+index b77f2ab..5b7d633 100755
+--- a/nura-tricks-manager
++++ b/nura-tricks-manager
+@@ -42,6 +42,14 @@ DESKTOP_DIR = Path.home() / ".local/share/applications"
+ ICON_DIR = Path.home() / ".local/share/icons"
+ USER_AGENT = "nura-tricks/1.1 (Linux; aarch64; Nura)"
+ 
++# Host immutable Ubuntu 24.04 glibc PanVK v9 (Mali-G57) driver & ICD,
++# visible inside Distrobox containers under /run/host and synced into
++# container-local paths so Steam pressure-vessel / DXVK sandboxes can mount them.
++HOST_GLIBC_PANVK_SO = Path("/usr/lib/nura-glibc-vulkan/libvulkan_panfrost.so")
++HOST_GLIBC_PANVK_ICD = Path("/usr/share/nura-glibc-vulkan/nura_panvk_icd.aarch64.json")
++CONTAINER_PANVK_SO = "/usr/local/lib/nura-panvk/libvulkan_panfrost.so"
++CONTAINER_PANVK_ICD = "/etc/vulkan/icd.d/nura_panvk_icd.aarch64.json"
++
+ PMOS_REPO_RE = re.compile(
+     r"^\s*(?:@[A-Za-z0-9._-]+\s+)?https?://(?P<host>[^/\s]+)/postmarket[Oo][Ss]/(?P<subpath>[^\s]+?)/?\s*$"
+ )
+@@ -709,6 +717,91 @@ sudo apt-get update -qq || true
+     return rc
+ 
+ 
++def has_host_glibc_panvk(
++    host_so: Path = HOST_GLIBC_PANVK_SO,
++    host_icd: Path = HOST_GLIBC_PANVK_ICD,
++) -> bool:
++    return host_so.is_file() and host_icd.is_file()
++
++
++def build_container_vulkan_sync_script(
++    host_so: Path = HOST_GLIBC_PANVK_SO,
++    host_icd: Path = HOST_GLIBC_PANVK_ICD,
++    container_so: str = CONTAINER_PANVK_SO,
++    container_icd: str = CONTAINER_PANVK_ICD,
++) -> str:
++    """Return a bash snippet executed inside Distrobox to sync host glibc PanVK v9."""
++    run_host_so = shlex.quote(f"/run/host{host_so}")
++    run_host_icd = shlex.quote(f"/run/host{host_icd}")
++    dst_so = shlex.quote(container_so)
++    dst_icd = shlex.quote(container_icd)
++    return f"""set -euo pipefail
++SRC_SO={run_host_so}
++SRC_ICD={run_host_icd}
++DST_SO={dst_so}
++DST_ICD={dst_icd}
++if [ ! -f "$SRC_SO" ] || [ ! -f "$SRC_ICD" ]; then
++    exit 0
++fi
++need_so=1
++if [ -f "$DST_SO" ]; then
++    s1="$(sha256sum "$SRC_SO" | awk '{{print $1}}')"
++    s2="$(sha256sum "$DST_SO" | awk '{{print $1}}')"
++    [ "$s1" = "$s2" ] && need_so=0
++fi
++need_icd=1
++if [ -f "$DST_ICD" ]; then
++    i1="$(sha256sum "$SRC_ICD" | awk '{{print $1}}')"
++    i2="$(sha256sum "$DST_ICD" | awk '{{print $1}}')"
++    [ "$i1" = "$i2" ] && need_icd=0
++fi
++if [ "$need_so" -eq 1 ]; then
++    sudo install -Dm755 "$SRC_SO" "$DST_SO"
++fi
++if [ "$need_icd" -eq 1 ]; then
++    sudo install -Dm644 "$SRC_ICD" "$DST_ICD"
++fi
++"""
++
++
++def sync_container_glibc_vulkan(
++    container_name: str,
++    stream: bool = False,
++    host_so: Path = HOST_GLIBC_PANVK_SO,
++    host_icd: Path = HOST_GLIBC_PANVK_ICD,
++) -> int:
++    if not has_host_glibc_panvk(host_so, host_icd) or not container_exists(container_name):
++        return 0
++    script = build_container_vulkan_sync_script(host_so=host_so, host_icd=host_icd)
++    rc, _ = run_in_container(container_name, script, stream=stream)
++    return rc
++
++
++def build_steam_launch_env(
++    rt_dir: Path,
++    base_env: Optional[Dict[str, str]] = None,
++    host_so: Path = HOST_GLIBC_PANVK_SO,
++    host_icd: Path = HOST_GLIBC_PANVK_ICD,
++) -> List[str]:
++    env_map = os.environ if base_env is None else base_env
++    ld_extra = f"{rt_dir}:{rt_dir / 'libs'}"
++    existing_ld = env_map.get("LD_LIBRARY_PATH", "")
++    ld_val = f"{ld_extra}:{existing_ld}" if existing_ld else ld_extra
++    env_args = [
++        "SHELL=/bin/bash",
++        "SDL_VIDEODRIVER=wayland,x11",
++        f"LD_LIBRARY_PATH={ld_val}",
++    ]
++    if (
++        has_host_glibc_panvk(host_so, host_icd)
++        and not env_map.get("VK_DRIVER_FILES")
++        and not env_map.get("VK_ICD_FILENAMES")
++    ):
++        env_args.append(f"VK_DRIVER_FILES={CONTAINER_PANVK_ICD}")
++        env_args.append(f"VK_ICD_FILENAMES={CONTAINER_PANVK_ICD}")
++    return env_args
++
++
+ def container_setup_done(container_name: str) -> bool:
+     if not container_exists(container_name):
+         return False
+@@ -870,6 +963,9 @@ def ensure_container_ready(catalog: Dict[str, Any]) -> None:
+         )
+         if rc != 0:
+             raise RuntimeError(f"Failed installing base container graphics dependencies (exit {rc})")
++        if has_host_glibc_panvk():
++            emit_step("正在配置容器内 Mali-G57 Vulkan (PanVK) 驱动…")
++            sync_container_glibc_vulkan(cname, stream=True)
+         st = load_state()
+         st["container_initialized"] = True
+         save_state(st)
+@@ -888,6 +984,8 @@ def ensure_container_ready(catalog: Dict[str, Any]) -> None:
+             if chk_rc == 0 and chk_out.strip():
+                 emit_progress(26, "正在把运行环境切换到清华源…")
+                 sync_container_apt_mirror(cname, True)
++        if has_host_glibc_panvk():
++            sync_container_glibc_vulkan(cname, stream=False)
+ 
+ 
+ def fetch_github_latest_release(repo: str, asset_regex: str, checksum_asset: str) -> Dict[str, Any]:
+@@ -1135,6 +1233,12 @@ def install_or_upgrade_steam_arm64(catalog: Dict[str, Any], app: Dict[str, Any])
+         if rc != 0:
+             return rc
+ 
++    if has_host_glibc_panvk():
++        emit_progress(48, "正在同步容器内 Mali-G57 Vulkan (PanVK) 驱动…")
++        vk_rc = sync_container_glibc_vulkan(cname, stream=True)
++        if vk_rc != 0:
++            print(f"[WARN] Failed syncing container glibc PanVK driver (exit {vk_rc})", flush=True)
++
+     emit_progress(50, "正在获取最新 Steam 安装包信息…")
+     manifest = parse_steam_vdf_manifest(http_get_text(app["manifest_url"], timeout=25))
+     version = manifest.get("version") or "unknown"
+@@ -1608,15 +1712,13 @@ def cmd_launch(catalog: Dict[str, Any], app_id: str, extra_args: List[str]) -> i
+         steam_root = Path.home() / ".local/share/Steam"
+         rt_dir = steam_root / "steamrtarm64"
+         steam_bin = str(rt_dir / "steam")
+-        ld_extra = f"{rt_dir}:{rt_dir / 'libs'}"
+-        existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+-        ld_val = f"{ld_extra}:{existing_ld}" if existing_ld else ld_extra
++        if has_host_glibc_panvk():
++            sync_container_glibc_vulkan(cname, stream=False)
++        env_args = build_steam_launch_env(rt_dir)
+         cmd = [
+             "distrobox", "enter", "--no-workdir", cname, "--",
+             "env",
+-            "SHELL=/bin/bash",
+-            "SDL_VIDEODRIVER=wayland,x11",
+-            f"LD_LIBRARY_PATH={ld_val}",
++            *env_args,
+             steam_bin,
+         ] + extra_args
+         os.execvp(cmd[0], cmd)
+@@ -1639,7 +1741,7 @@ def cmd_launch(catalog: Dict[str, Any], app_id: str, extra_args: List[str]) -> i
+ def main() -> int:
+     if len(sys.argv) < 2:
+         print(
+-            "Usage: nura-ai-apps <status | check-updates | install APP | upgrade APP | upgrade-all | uninstall APP | launch APP [args...] | set-container-mirror tuna|official | sync-container-mirror>",
++            "Usage: nura-ai-apps <status | check-updates | install APP | upgrade APP | upgrade-all | uninstall APP | launch APP [args...] | set-container-mirror tuna|official | sync-container-mirror | sync-container-vulkan>",
+             file=sys.stderr,
+         )
+         return 2
+@@ -1684,6 +1786,8 @@ def main() -> int:
+     if cmd == "sync-container-mirror":
+         mirror = inspect_alpine_mirrors()
+         return sync_container_apt_mirror(catalog["container"]["name"], is_host_using_tuna(mirror))
++    if cmd == "sync-container-vulkan":
++        return sync_container_glibc_vulkan(catalog["container"]["name"], stream=True)
+ 
+     print(f"Invalid command or arguments: {' '.join(sys.argv[1:])}", file=sys.stderr)
+     return 2
+diff --git a/test_nura_tricks.py b/test_nura_tricks.py
+index d5bf6f0..8533107 100755
+--- a/test_nura_tricks.py
++++ b/test_nura_tricks.py
+@@ -94,6 +94,61 @@ class TestNuraTricks(unittest.TestCase):
+         self.assertEqual(ai_manager.compare_versions("2.0.29~next", "v2.0.29-next"), 0)
+         self.assertEqual(ai_manager.compare_versions("0.3.0-rc.5", "0.3.0"), -1)
+ 
++    def test_glibc_panvk_catalog_and_sync_script(self):
++        catalog = json.loads((HERE / "apps.json").read_text(encoding="utf-8"))
++        base_pkgs = set(catalog["container"]["base_packages"])
++        self.assertIn("libvulkan1", base_pkgs)
++        self.assertIn("libwayland-client0", base_pkgs)
++        steam = next(a for a in catalog["apps"] if a["id"] == "steam")
++        steam_deps = set(steam["container_deps"])
++        for req in (
++            "libvulkan1",
++            "libwayland-client0",
++            "libx11-xcb1",
++            "libxcb-dri3-0",
++            "libxcb-present0",
++            "libxcb-randr0",
++            "libxcb-shm0",
++            "libxcb-sync1",
++            "libxcb-xfixes0",
++            "libxshmfence1",
++            "vulkan-tools",
++        ):
++            self.assertIn(req, steam_deps)
++
++        script = ai_manager.build_container_vulkan_sync_script()
++        self.assertIn("/run/host/usr/lib/nura-glibc-vulkan/libvulkan_panfrost.so", script)
++        self.assertIn("/run/host/usr/share/nura-glibc-vulkan/nura_panvk_icd.aarch64.json", script)
++        self.assertIn("/usr/local/lib/nura-panvk/libvulkan_panfrost.so", script)
++        self.assertIn("/etc/vulkan/icd.d/nura_panvk_icd.aarch64.json", script)
++        self.assertIn("sha256sum", script)
++
++    def test_steam_launch_env_panvk_override(self):
++        with tempfile.TemporaryDirectory() as td:
++            so = Path(td) / "libvulkan_panfrost.so"
++            icd = Path(td) / "nura_panvk_icd.aarch64.json"
++            rt_dir = Path("/tmp/steamrtarm64")
++
++            # Absent host files -> do not inject VK_DRIVER_FILES
++            env_absent = ai_manager.build_steam_launch_env(rt_dir, base_env={}, host_so=so, host_icd=icd)
++            self.assertFalse(any(e.startswith("VK_DRIVER_FILES=") for e in env_absent))
++
++            # Present host files -> inject VK_DRIVER_FILES and VK_ICD_FILENAMES
++            so.write_bytes(b"ELF")
++            icd.write_text("{}", encoding="utf-8")
++            env_present = ai_manager.build_steam_launch_env(rt_dir, base_env={}, host_so=so, host_icd=icd)
++            self.assertIn(f"VK_DRIVER_FILES={ai_manager.CONTAINER_PANVK_ICD}", env_present)
++            self.assertIn(f"VK_ICD_FILENAMES={ai_manager.CONTAINER_PANVK_ICD}", env_present)
++
++            # Explicit user override is respected
++            env_custom = ai_manager.build_steam_launch_env(
++                rt_dir,
++                base_env={"VK_DRIVER_FILES": "/custom/icd.json"},
++                host_so=so,
++                host_icd=icd,
++            )
++            self.assertFalse(any(e.startswith("VK_DRIVER_FILES=") for e in env_custom))
++
+ 
+ if __name__ == "__main__":
+     unittest.main(verbosity=2)

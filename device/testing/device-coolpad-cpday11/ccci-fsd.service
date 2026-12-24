@@ -1,7 +1,7 @@
 [Unit]
 Description=MediaTek MT6789 CCCI Read-Only NVRAM Filesystem & RPC Daemon
 After=local-fs.target systemd-udev-trigger.service
-Before=mtk-connsys.service ModemManager.service
+Before=ModemManager.service
 Wants=ModemManager.service
 ConditionPathExists=/dev/ccci_fs
 
