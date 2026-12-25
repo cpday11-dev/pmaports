@@ -1,0 +1,398 @@
+diff --git a/opengps/fwextract.py b/opengps/fwextract.py
+index 492a345..e63ebd3 100644
+--- a/opengps/fwextract.py
++++ b/opengps/fwextract.py
+@@ -12,34 +12,47 @@ mnld downloads on this tablet (44 x FE0C chunks, 61440 bytes) is identified by i
+ """
+ import hashlib, os, sys
+ 
+-KNOWN = {  # sha256 -> (size, description)
+-    "ac35cea91bfa03bd8158411576d01d51644c699603855a8cc1db0bf2e4b2a332": (61440, "MT6755 (libmnl.so, mnld 2008-12-31 build)"),
++KNOWN = {  # sha256 -> (size, chip, description)
++    "ac35cea91bfa03bd8158411576d01d51644c699603855a8cc1db0bf2e4b2a332": (61440, "mt6755", "MT6755 (libmnl.so, mnld 2008-12-31 build)"),
++    "2f80f3613f69cb39666627e2a6924f485d548321838e8da81dc99d5532a37c09": (71832, "mt6789", "MT6789 MOET_L1_DSP_0007_0115"),
++    "54cb03a27d9d10fab54dce3d72f39e63703b1ae005ced246fecf5c1e2e3699e8": (70410, "mt6789", "MT6789 MOET_L1_DSP_0008_C162"),
+ }
+-HEAD = bytes.fromhex("fb417bf3fb41c982fb414681fb412681")
++HEADS = [
++    (bytes.fromhex("fb417bf3fb41c982fb414681fb412681"), 0),  # MT6755 payload directly
++    (bytes.fromhex("4c8c00640464c801"), 8),                  # MT6789 MOET_L1_DSP_0007_0115 (skip 8B header)
++    (bytes.fromhex("8589006404640100"), 8),                  # MT6789 MOET_L1_DSP_0008_C162 (skip 8B header)
++]
+ 
+ 
+ def find(lib):
+-    i = -1
+-    while True:
+-        i = lib.find(HEAD, i + 1)
+-        if i < 0:
+-            return None
+-        for sha, (size, desc) in KNOWN.items():
+-            img = lib[i:i + size]
+-            if hashlib.sha256(img).hexdigest() == sha:
+-                return i, img, desc
++    for head, skip in HEADS:
++        i = -1
++        while True:
++            i = lib.find(head, i + 1)
++            if i < 0:
++                break
++            start = i + skip
++            for sha, (size, chip, desc) in KNOWN.items():
++                img = lib[start:start + size]
++                if len(img) == size and hashlib.sha256(img).hexdigest() == sha:
++                    return start, img, chip, desc
++    return None
+ 
+ 
+ def main():
+-    cands = ["/vendor/lib/libmnl.so", "/system/vendor/lib/libmnl.so", "/mnt/vendor/lib/libmnl.so"]
++    cands = [
++        "/vendor/lib64/libmnl.so", "/vendor/lib/libmnl.so",
++        "/system/vendor/lib64/libmnl.so", "/system/vendor/lib/libmnl.so",
++        "/mnt/vendor/lib64/libmnl.so", "/mnt/vendor/lib/libmnl.so",
++    ]
+     src = sys.argv[1] if len(sys.argv) > 1 else next((c for c in cands if os.path.exists(c)), None)
+     if not src:
+-        sys.exit("libmnl.so not found; pass the path of the device's vendor/lib/libmnl.so")
+-    dst = sys.argv[2] if len(sys.argv) > 2 else "/lib/firmware/mediatek/mt6755_gps.bin"
++        sys.exit("libmnl.so not found; pass the path of the device's vendor/lib[64]/libmnl.so")
+     r = find(open(src, "rb").read())
+     if not r:
+         sys.exit("no known GPS firmware image in %s" % src)
+-    off, img, desc = r
++    off, img, chip, desc = r
++    dst = sys.argv[2] if len(sys.argv) > 2 else "/usr/lib/firmware/mediatek/%s_gps.bin" % chip
+     os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+     open(dst, "wb").write(img)
+     print("%s: %d bytes at offset %d (%s) -> %s" % (src, len(img), off, desc, dst))
+diff --git a/opengps/fwload.py b/opengps/fwload.py
+index a892c5f..77e0e36 100644
+--- a/opengps/fwload.py
++++ b/opengps/fwload.py
+@@ -21,6 +21,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
+ CHUNK = 1400
+ IOC_CO_CLOCK, IOC_RTC, IOC_EFUSE, IOC_HWVER, IOC_FWVER = 11, 10, 9, 7, 8
+ PLAIN = {0xFE31, 0xFE32}
++FW_CANDIDATES = [
++    "/usr/lib/firmware/mediatek/mt6789_gps.bin",
++    "/lib/firmware/mediatek/mt6789_gps.bin",
++    "/var/lib/venc-fw/mediatek/mt6789_gps.bin",
++    "/usr/lib/firmware/mediatek/mt6755_gps.bin",
++    "/lib/firmware/mediatek/mt6755_gps.bin",
++]
++
++
++def find_default_fw():
++    for path in FW_CANDIDATES:
++        if os.path.exists(path):
++            return path
++    return FW_CANDIDATES[0]
+ 
+ 
+ class Chip:
+@@ -79,14 +93,15 @@ class Chip:
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+-    ap.add_argument("--fw", default="/lib/firmware/mediatek/mt6755_gps.bin")
++    ap.add_argument("--fw", default=None)
+     ap.add_argument("--config", help="FE08 config as hex file (default: built by gpscfg.py)")
+     ap.add_argument("--minimal", action="store_true", help="only the FE08 fields the core needs")
+     ap.add_argument("--listen", type=float, default=0)
+     ap.add_argument("--log")
+     a = ap.parse_args()
+-    fw = open(a.fw, "rb").read()
+-    cfg = bytes.fromhex("".join(l.split("#")[0] for l in open(a.config))) if a.config else gpscfg.build(a.minimal)
++    fw_path = a.fw or find_default_fw()
++    fw = open(fw_path, "rb").read()
++    cfg = bytes.fromhex("".join(l.split("#")[0] for l in open(a.config))) if a.config else gpscfg.build(a.minimal, fw=fw)
+     t0 = time.monotonic()
+     c = Chip()
+     print("ioctl co_clock=%s rtc=%s" % (c.ioctl(IOC_CO_CLOCK), c.ioctl(IOC_RTC)))
+diff --git a/opengps/gpscfg.py b/opengps/gpscfg.py
+index c5b3d5d..800054a 100644
+--- a/opengps/gpscfg.py
++++ b/opengps/gpscfg.py
+@@ -28,12 +28,35 @@ TUNING = {          # stock mnld defaults; optional
+ }
+ 
+ 
+-def build(minimal=False):
++# Per-chip DSP load/entry/seed parameters from stock libmnl.so 8-byte DSP headers:
++#   u16[8] = load address, u16[9] = entry address, u16[10] = cipher/version seed, u16[11] = chunk count
++CHIP_OVERRIDES = {
++    "mt6755": {8: 0x8000, 9: 0x8004, 10: 0x007B, 11: 44},
++    "mt6789": {8: 0x6400, 9: 0x6404, 10: 0x01C8, 11: 52},       # MOET_L1_DSP_0007_0115 (71832 B)
++    "mt6789_c": {8: 0x6400, 9: 0x6404, 10: 0x0001, 11: 51},     # MOET_L1_DSP_0008_C162 (70410 B)
++}
++
++
++def detect_chip(fw=None):
++    if fw is not None:
++        if len(fw) == 71832 or b"MOET_L1_DSP_0007_0115" in fw[-64:]:
++            return "mt6789"
++        if len(fw) == 70410 or b"MOET_L1_DSP_0008_C162" in fw[-64:]:
++            return "mt6789_c"
++    return "mt6755"
++
++
++def build(minimal=False, fw=None, chip=None):
+     f = [0] * 53
+     f[0] = 0x001A                   # sub-command id
+     f_upd = dict(REQUIRED)
+     if not minimal:
+         f_upd.update(TUNING)
++    sel = chip or detect_chip(fw)
++    if sel in CHIP_OVERRIDES:
++        f_upd.update(CHIP_OVERRIDES[sel])
++    if fw is not None:
++        f_upd[11] = (len(fw) + 1399) // 1400
+     for k, v in f_upd.items():
+         f[k] = v
+     return struct.pack("<53H", *f)
+diff --git a/opengps/ogps.py b/opengps/ogps.py
+index f1b02b4..dc34347 100644
+--- a/opengps/ogps.py
++++ b/opengps/ogps.py
+@@ -13,7 +13,7 @@ import argparse, calendar, collections, math, multiprocessing as mp, os, struct,
+ import numpy as np
+ import ephem, pvt, navmsg, gpscfg
+ from stpgps import descramble
+-from fwload import Chip, PLAIN, HERE, CHUNK
++from fwload import Chip, PLAIN, HERE, CHUNK, find_default_fw
+ 
+ INIT_FE05 = ["0a0000000000000000", "3200000000", "3600000000", "2a00000000", "3400000100",
+              "0f0000e803", "1500000200", "1900000300"]
+@@ -61,6 +61,91 @@ class NmeaPty:
+                 pass
+ 
+ 
++class NmeaUnixSocket:
++    """Broadcast NMEA sentences over a Unix stream socket (for Geoclue nmea-socket)."""
++
++    def __init__(self, path):
++        import socket
++        self.path = path
++        self.clients = []
++        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
++        if os.path.lexists(path):
++            os.unlink(path)
++        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        self.srv.setblocking(False)
++        self.srv.bind(path)
++        os.chmod(path, 0o666)
++        self.srv.listen(8)
++
++    def poll(self):
++        while True:
++            try:
++                conn, _ = self.srv.accept()
++                conn.setblocking(False)
++                self.clients.append(conn)
++            except BlockingIOError:
++                break
++            except OSError:
++                break
++
++    def write(self, text):
++        self.poll()
++        if not self.clients:
++            return
++        data = text.encode()
++        alive = []
++        for conn in self.clients:
++            try:
++                conn.sendall(data)
++                alive.append(conn)
++            except BlockingIOError:
++                alive.append(conn)
++            except OSError:
++                try:
++                    conn.close()
++                except OSError:
++                    pass
++        self.clients = alive
++
++    def close(self):
++        for conn in self.clients:
++            try:
++                conn.close()
++            except OSError:
++                pass
++        self.clients = []
++        try:
++            self.srv.close()
++        except OSError:
++            pass
++        if os.path.lexists(self.path):
++            try:
++                os.unlink(self.path)
++            except OSError:
++                pass
++
++
++class NmeaMux:
++    """Fan out NMEA output to any combination of pty, file, and Unix socket."""
++
++    def __init__(self, sinks):
++        self.sinks = sinks
++
++    def poll(self):
++        for s in self.sinks:
++            if hasattr(s, "poll"):
++                s.poll()
++
++    def write(self, text):
++        for s in self.sinks:
++            s.write(text)
++
++    def close(self):
++        for s in self.sinks:
++            if hasattr(s, "close"):
++                s.close()
++
++
+ def _ck(s):
+     x = 0
+     for ch in s:
+@@ -86,7 +171,7 @@ def nmea_sentences(gpst, lat, lon, h, svs, rms):
+ def fetch_brdc(dirn):
+     """today's IGS merged broadcast ephemeris from BKG (open access); returns path or None"""
+     import urllib.request
+-    tm = time.gmtime()
++    os.makedirs(dirn, exist_ok=True)
+     for back in (0, 1):
+         t = time.gmtime(time.time() - back * 86400)
+         name = "BRDC00WRD_S_%04d%03d0000_01D_MN.rnx.gz" % (t.tm_year, t.tm_yday)
+@@ -94,11 +179,20 @@ def fetch_brdc(dirn):
+         dst = os.path.join(dirn, name)
+         try:
+             if not os.path.exists(dst) or time.time() - os.path.getmtime(dst) > 3600:
+-                urllib.request.urlretrieve(url, dst + ".part")
++                with urllib.request.urlopen(url, timeout=8) as r, open(dst + ".part", "wb") as f:
++                    while True:
++                        chunk = r.read(65536)
++                        if not chunk:
++                            break
++                        f.write(chunk)
+                 os.replace(dst + ".part", dst)
+             print("broadcast ephemeris: %s" % dst, flush=True)
+             return dst
+         except Exception as ex:
++            try:
++                os.unlink(dst + ".part")
++            except OSError:
++                pass
+             print("download %s failed: %s" % (url, ex), flush=True)
+     return None
+ 
+@@ -587,6 +681,8 @@ class Daemon:
+                 self.temp = p[12] | p[13] << 8
+             if f.mtype == 0xFE2C:
+                 ms = (p[0] | p[1] << 8) << 16 | (p[2] | p[3] << 8)
++                if getattr(self, "nmea", None) and hasattr(self.nmea, "poll"):
++                    self.nmea.poll()
+                 self.on_epoch(ms)
+                 if tty or self.locked != shown or self.epochs % 60 == 0:   # quieter under systemd
+                     print("%s epoch ms=%6d locked=%d" % (time.strftime("%H:%M:%S"), ms, self.locked), flush=True)
+@@ -615,11 +711,12 @@ class Daemon:
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+-    ap.add_argument("--fw", default="/lib/firmware/mediatek/mt6755_gps.bin")
++    ap.add_argument("--fw", default=None)
+     ap.add_argument("--config", help="FE08 config as hex file (default: built by gpscfg.py)")
+     ap.add_argument("--minimal", action="store_true", help="only the FE08 fields the core needs")
+     ap.add_argument("--nmea", help="write NMEA (GGA/RMC/GSA) to this file or FIFO")
+     ap.add_argument("--pty", help="create a pseudo-terminal for gpsd and symlink it here (e.g. /run/opengps/gps0)")
++    ap.add_argument("--nmea-socket", help="serve NMEA over a Unix stream socket for Geoclue (e.g. /run/opengps/nmea.sock)")
+     ap.add_argument("--state", default="/var/lib/opengps/last.json", help="last position (start-up hint)")
+     ap.add_argument("--download", action="store_true", help="fetch today's IGS broadcast ephemeris (BKG) if --nav is not given")
+     ap.add_argument("--nav", help="RINEX broadcast nav (optional: ephemerides are also decoded from the satellites)")
+@@ -634,8 +731,15 @@ def main():
+     ap.add_argument("--cold", action="store_true", help="cold start: no position needed; the chip searches the sky, orbits and time come from the satellites")
+     ap.add_argument("--log", help="log every chip message and solver event here (large)")
+     a = ap.parse_args()
+-    # NMEA output first: a pty exists from the start (gpsd can open it before the first fix)
+-    nmea = NmeaPty(a.pty) if a.pty else open(a.nmea, "w", buffering=1) if a.nmea else None
++    # NMEA output first: pty/socket exist from the start (gpsd/geoclue can attach before first fix)
++    nmea_sinks = []
++    if a.pty:
++        nmea_sinks.append(NmeaPty(a.pty))
++    if a.nmea:
++        nmea_sinks.append(open(a.nmea, "w", buffering=1))
++    if a.nmea_socket:
++        nmea_sinks.append(NmeaUnixSocket(a.nmea_socket))
++    nmea = NmeaMux(nmea_sinks) if nmea_sinks else None
+     nav = navmsg.NavStore.load(a.ephcache)
+     if not a.nav and a.download:
+         a.nav = fetch_brdc(os.path.dirname(a.ephcache))
+@@ -662,19 +766,22 @@ def main():
+             print("no position (--pos or a last fix in --state): doing a cold start", flush=True)
+         a.cold = True
+         lat, lon, h = 0.0, 0.0, 0.0
+-    fw = open(a.fw, "rb").read()
+-    cfg = bytes.fromhex("".join(l.split("#")[0] for l in open(a.config))) if a.config else gpscfg.build(a.minimal)
+-    for attempt in range(3):     # a missed reply anywhere: power-cycle the GPS function, start again
+-        c = Chip()
++    fw_path = a.fw or find_default_fw()
++    fw = open(fw_path, "rb").read()
++    cfg = bytes.fromhex("".join(l.split("#")[0] for l in open(a.config))) if a.config else gpscfg.build(a.minimal, fw=fw)
++    for attempt in range(15):    # wait for /dev/stpgps & CONNSYS bring-up, retry on missed reply
++        c = None
+         try:
++            c = Chip()
+             bringup(c, fw, cfg)
+             break
+-        except TimeoutError as ex:
+-            print("bring-up failed (%s), retrying" % ex, flush=True)
+-            os.close(c.fd)
++        except (TimeoutError, OSError) as ex:
++            print("bring-up failed (%s), retrying (%d/15)" % (ex, attempt + 1), flush=True)
++            if c is not None:
++                os.close(c.fd)
+             time.sleep(2)
+     else:
+-        sys.exit("GPS core bring-up failed 3 times")
++        sys.exit("GPS core bring-up failed")
+     OMIT.update(x for x in a.debug_omit.split(",") if x)
+     if "init05" not in OMIT:
+         for hx in INIT_FE05:
+@@ -715,6 +822,8 @@ def main():
+         d.run(a.secs)
+     finally:
+         os.close(c.fd)
++        if nmea:
++            nmea.close()
+         d.save_state()
+         if d.fixes:
+             print("fixes: %d, median %.6f %.6f h=%.0f" % (len(d.fixes), *np.median(np.array(d.fixes), axis=0)), flush=True)
+diff --git a/systemd/opengps.service b/systemd/opengps.service
+index ce17147..454eb85 100644
+--- a/systemd/opengps.service
++++ b/systemd/opengps.service
+@@ -11,18 +11,19 @@
+ # --download fetches today's broadcast orbits (needs network; drop it for satellites-only operation).
+ 
+ [Unit]
+-Description=opengps - open-source GPS engine for the MediaTek MT6755 connsys GPS core
++Description=opengps - open-source GPS engine for MediaTek connsys GPS cores
+ Wants=network-online.target
+-After=network-online.target time-sync.target
+-Before=gpsd.service
++After=network-online.target time-sync.target ccci-fsd.service
++Before=gpsd.service geoclue.service
+ 
+ [Service]
+ Type=simple
+-ExecStart=/usr/bin/python3 /usr/local/lib/opengps/ogps.py --download --pty /run/opengps/gps0
++ExecStart=/usr/bin/opengps --download --pty /run/opengps/gps0 --nmea-socket /run/opengps/nmea.sock
+ # gpsd does not reopen a pty that went away: after a restart of this service, hand it the new one
+ ExecStartPost=-/bin/sh -c 'for i in $(seq 30); do [ -e /run/opengps/gps0 ] && break; sleep 1; done; command -v gpsdctl >/dev/null && systemctl -q is-active gpsd && { gpsdctl remove /run/opengps/gps0; gpsdctl add /run/opengps/gps0; }; true'
+ StateDirectory=opengps
+ RuntimeDirectory=opengps
++RuntimeDirectoryMode=0755
+ RuntimeDirectoryPreserve=no
+ Restart=on-failure
+ RestartSec=15

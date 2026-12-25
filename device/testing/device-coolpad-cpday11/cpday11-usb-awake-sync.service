@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync Coolpad CPDAY11 USB sleep inhibitor state
+After=systemd-logind.service systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/device-coolpad-cpday11/cpday11-usb-awake-sync
+
+[Install]
+WantedBy=multi-user.target

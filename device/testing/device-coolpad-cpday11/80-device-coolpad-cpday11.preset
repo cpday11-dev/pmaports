@@ -4,3 +4,5 @@ enable ccci-fsd.service
 enable ccci-audd.service
 enable mtk-imsd.service
 enable cpday11-apn-autoprov.service
+enable cpday11-usb-awake-sync.service
+enable opengps.service

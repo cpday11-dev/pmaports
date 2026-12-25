@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+usb_connected() {
+	# 1. USB-C port partner attached (PC USB, OTG peripheral, or USB-C charger)
+	for p in /sys/class/typec/*-partner; do
+		[ -e "$p" ] && return 0
+	done
+
+	# 2. USB power supply online (charger or host VBUS)
+	for psy in /sys/class/power_supply/*; do
+		[ -r "$psy/type" ] && [ -r "$psy/online" ] || continue
+		case "$(cat "$psy/type" 2>/dev/null || true)" in
+			USB|USB_DCP|USB_CDP|USB_ACA|USB_C|USB_PD|USB_PD_DRP|USB_PD_PPS)
+				if [ "$(cat "$psy/online" 2>/dev/null || echo 0)" = "1" ]; then
+					return 0
+				fi
+				;;
+		esac
+	done
+
+	# 3. USB gadget controller connected to host
+	for udc in /sys/class/udc/*; do
+		[ -r "$udc/state" ] || continue
+		case "$(cat "$udc/state" 2>/dev/null || true)" in
+			configured|addressed|powered)
+				return 0
+				;;
+		esac
+	done
+
+	return 1
+}
+
+if usb_connected; then
+	systemctl start --no-block cpday11-usb-awake.service
+else
+	systemctl stop --no-block cpday11-usb-awake.service
+fi

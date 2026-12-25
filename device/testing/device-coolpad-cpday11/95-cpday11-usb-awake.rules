@@ -1,0 +1,4 @@
+# Keep system awake whenever a USB-C partner, USB charger, or USB host is attached
+SUBSYSTEM=="typec", ACTION=="add|remove|change", RUN+="/usr/lib/device-coolpad-cpday11/cpday11-usb-awake-sync"
+SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="USB*", ACTION=="add|remove|change", RUN+="/usr/lib/device-coolpad-cpday11/cpday11-usb-awake-sync"
+SUBSYSTEM=="udc", ACTION=="add|remove|change", RUN+="/usr/lib/device-coolpad-cpday11/cpday11-usb-awake-sync"

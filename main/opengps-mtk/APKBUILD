@@ -1,0 +1,62 @@
+# Maintainer: cpday11-dev <dev@cpday11-dev.github.io>
+pkgname=opengps-mtk
+pkgver=0_git20261110
+pkgrel=0
+_commit="c759ebdd30a5a3da8e57f39a450f2145cd8eb45c"
+pkgdesc="Open-source GPS engine for MediaTek CONNSYS GPS cores (replaces mnld)"
+url="https://github.com/pminervini/opengps-mtk"
+arch="noarch"
+license="GPL-2.0-or-later"
+depends="
+	py3-numpy
+	python3
+"
+subpackages="$pkgname-systemd"
+source="
+	$pkgname-$_commit.tar.gz::https://github.com/pminervini/opengps-mtk/archive/$_commit.tar.gz
+	0001-mt6789-support-and-geoclue-nmea-socket.patch
+"
+options="!check"
+builddir="$srcdir/$pkgname-$_commit"
+
+package() {
+	mkdir -p "$pkgdir/usr/lib/opengps" "$pkgdir/usr/bin"
+	install -Dm644 opengps/*.py -t "$pkgdir/usr/lib/opengps/"
+	chmod 755 \
+		"$pkgdir/usr/lib/opengps/ogps.py" \
+		"$pkgdir/usr/lib/opengps/fwload.py" \
+		"$pkgdir/usr/lib/opengps/fwextract.py" \
+		"$pkgdir/usr/lib/opengps/gpsmon.py"
+
+	cat > "$pkgdir/usr/bin/opengps" <<-EOF
+		#!/bin/sh
+		exec /usr/bin/python3 /usr/lib/opengps/ogps.py "\$@"
+	EOF
+	cat > "$pkgdir/usr/bin/opengps-fwload" <<-EOF
+		#!/bin/sh
+		exec /usr/bin/python3 /usr/lib/opengps/fwload.py "\$@"
+	EOF
+	cat > "$pkgdir/usr/bin/opengps-fwextract" <<-EOF
+		#!/bin/sh
+		exec /usr/bin/python3 /usr/lib/opengps/fwextract.py "\$@"
+	EOF
+	cat > "$pkgdir/usr/bin/opengps-gpsmon" <<-EOF
+		#!/bin/sh
+		exec /usr/bin/python3 /usr/lib/opengps/gpsmon.py "\$@"
+	EOF
+	chmod 755 \
+		"$pkgdir/usr/bin/opengps" \
+		"$pkgdir/usr/bin/opengps-fwload" \
+		"$pkgdir/usr/bin/opengps-fwextract" \
+		"$pkgdir/usr/bin/opengps-gpsmon"
+
+	install -Dm644 systemd/opengps.service \
+		"$pkgdir/usr/lib/systemd/system/opengps.service"
+	install -Dm644 LICENSE \
+		"$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+sha512sums="
+3d71cf9697e87159ee8218c14d23769ea0deab7aa6b7f693daa2b89ccd87f79bdc04459e79d8584824463dc6ec9e336ee09ea4ce7c6bcbf46f2dd3835719f2be  opengps-mtk-c759ebdd30a5a3da8e57f39a450f2145cd8eb45c.tar.gz
+0c80f361be5addba3dd231d4a07e35090e62a3a26dd70ede38e1eeb3487b3ac2bfefc1b72f9237958950954b3d09dfb34459a64b5a3ccd9c3d3e8c5e3b8514b5  0001-mt6789-support-and-geoclue-nmea-socket.patch
+"

@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep Coolpad CPDAY11 awake while USB is connected
+After=systemd-logind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --mode=block --who=cpday11-usb-awake --why="USB connected" /usr/bin/sleep infinity
+Restart=on-failure
+RestartSec=2

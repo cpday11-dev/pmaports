@@ -3,7 +3,7 @@ maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=device-coolpad-cpday11
 pkgdesc="Coolpad CPDAY11"
 pkgver=1
-pkgrel=30
+pkgrel=32
 url="https://github.com/cpday11-dev/docs"
 license="MIT"
 arch="aarch64"
@@ -17,6 +17,7 @@ depends="
 	modemmanager>=1.25.95_git20261117-r4
 	nura-tricks
 	opencore-amr
+	opengps-mtk
 	postmarketos-base
 	python3
 	util-linux-misc
@@ -44,7 +45,9 @@ source="
 	80-device-coolpad-cpday11.preset
 	85-device-coolpad-cpday11-duranium-initrd.preset
 	85-device-coolpad-cpday11-duranium.preset
+	90-cpday11-opengps.conf
 	90-cpday11-super.rules
+	95-cpday11-usb-awake.rules
 	99-cpday11-usb-mac.conf
 	ModemManager-mtk-ccci.conf
 	aw88395_acf.bin
@@ -63,6 +66,7 @@ source="
 	cpday11-duranium-no-timeout.conf
 	cpday11-duranium-ota.pub.asc
 	cpday11-firstboot-oobe.conf
+	cpday11-gps-fw.tar.xz
 	cpday11-mark-boot-successful.service
 	cpday11-modem-launch
 	cpday11-ota-source.conf
@@ -70,9 +74,13 @@ source="
 	cpday11-super-loop.service
 	cpday11-systemd-firstboot.conf
 	cpday11-sysupdate-target.conf
+	cpday11-usb-awake-sync
+	cpday11-usb-awake-sync.service
+	cpday11-usb-awake.service
 	cpday11-usb-devmode.conf
 	cpday11-userdata-init
 	cpday11-userdata-init.service
+	cpday11-venc-fw.tar.xz
 	deviceinfo
 	feedbackd-coolpad-cpday11.json
 	keepassxc.ini
@@ -214,6 +222,12 @@ package() {
 	install -Dm644 "$srcdir"/connsys-fw/* \
 		-t "$pkgdir/usr/lib/firmware/"
 	mkdir -p "$pkgdir/usr/lib/firmware/mediatek/mt6789"
+	install -Dm644 "$srcdir"/venc-fw/* \
+		-t "$pkgdir/usr/lib/firmware/mediatek/mt6789/"
+	install -Dm644 "$srcdir"/gps-fw/mt6789_gps.bin \
+		"$pkgdir/usr/lib/firmware/mediatek/mt6789_gps.bin"
+	install -Dm644 "$srcdir/90-cpday11-opengps.conf" \
+		"$pkgdir/etc/geoclue/conf.d/90-cpday11-opengps.conf"
 	ln -sf /run/ccci_fs/.lower/nvdata/APCFG/APRDEB/WIFI \
 		"$pkgdir/usr/lib/firmware/mediatek/mt6789/WIFI"
 	ln -sf /run/ccci_fs/.lower/nvdata/APCFG/APRDEB/BT_Addr \
@@ -236,6 +250,16 @@ package() {
 		"$pkgdir/etc/systemd/logind.conf.d/zz-cpday11-suspend.conf"
 	install -Dm644 "$srcdir/10-cpday11-sleep.conf" \
 		"$pkgdir/etc/systemd/sleep.conf.d/10-cpday11-sleep.conf"
+
+	# Keep system awake while any USB connection (PC, OTG, or charger) is attached
+	install -Dm755 "$srcdir/cpday11-usb-awake-sync" \
+		"$pkgdir/usr/lib/$pkgname/cpday11-usb-awake-sync"
+	install -Dm644 "$srcdir/cpday11-usb-awake.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/cpday11-usb-awake-sync.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/95-cpday11-usb-awake.rules" \
+		"$pkgdir/usr/lib/udev/rules.d/95-cpday11-usb-awake.rules"
 
 	# MT6789 CCCI cellular baseband daemons (RO NVRAM overlay, RPC, CS audio, VoLTE/IMS)
 	install -Dm755 "$builddir/ccci_fsd" \
@@ -344,10 +368,12 @@ sha512sums="
 c891b5ecbd4d16574b7e18507470958ffb7d745fc51ddf7c702fa9395cf4bf26cf3ada6e956728fe9410c1c260870cbcfadd9d7652c56deffc42646fa703ec62  50-mt6789-alsa.conf
 301588782511bb48d99c953db1773df523cbdfa7095dcb25dbc306d0d89c715fcbc36e961aae89e256cbe66efeb2797cb7d583b4aaf70300a6adcfd7e44ee9fe  50-mt6789-latency.conf
 5a4cac488ac072f49ca7ec380617d823cbf454c02dc28fd6d30920adc77eb5e6f348a713196c76b3f4b446b10328786882b3a9963c1cd3aa4651ebe4aabb493f  50-mt6789.pa
-c189d3dd33cefc70f5fb524c3de8dccc48310f307470860197860edd95626ac93291278fa6d087c28cd7f7725fe331ed80acd9a592b3c26ae53ebc34e5b9cd4e  80-device-coolpad-cpday11.preset
+3a3b6bc2544bbce7e988757848bd5affebff2ce62bc60e3f99a0ccf5f2a2537a0b637d72eab93a47b3b20a72390a56e88391f6fe4fddd30ff653d1bfcaadbf7e  80-device-coolpad-cpday11.preset
 af49430e25a806c0a570717a228a6d833a755eab64254ec61e582e32e8209152543591ec82d53d1bda35575e278b45596eec9085efa3ed1e77e50e2d6c9cffa1  85-device-coolpad-cpday11-duranium-initrd.preset
 2fa240009086c2e055638324d72fde0f0287174c0e89edb830d42024b1d7bb68cf8ad31ce17b5d63f65fee82d9041132d168662eac456c70503b839400af9f34  85-device-coolpad-cpday11-duranium.preset
+5dd4fc0fa4471ba2943a3f3f1da40c7d4325917adb479defe14a6dd97a1cb35cc3c7a85c5b90f7f754f16f134028ae40a809849c5bd50c268caeaee353aa7383  90-cpday11-opengps.conf
 4c70e11f6637dc702d1544bc2bc2aa2395dec3b34a6ed2fb9c22ea9200855b0fab1690d0df0139dc1b459110456ab61bdf9dcb9f781158f7533259193169cfb3  90-cpday11-super.rules
+7dc58141c7555e868415d7f1b91c41868bba8ec8a814b72d1811743b83ebddba0b008e669922b4020ea80876beaeb78a273d1cae1d52a144fbf712dbdf20fd03  95-cpday11-usb-awake.rules
 9b11187096998f781b0670f55bca103b723cc95d3628bc776725ddbda1f8cb74865f1171b423ac953e8c0c2cc7d9e75cda3d229b1eae61b9d0f8090fc3527dc6  99-cpday11-usb-mac.conf
 7b21c12b7c1814a3b984d4d7e274702b7527e4d00e9e5e42e1124eb17560534098a850fa5c3b0b95fdca5bedd6697df9c999e7754cfeb0e07c33d8c16ec6ab3c  ModemManager-mtk-ccci.conf
 022050099f56e7cff47e96115b0b6c05bd749fb73f2f646be4e5ba99526331516130ee6bc77f3e6789559e802671e6e610bf0419e3d52d47bde3c0c490b4a6f2  aw88395_acf.bin
@@ -366,6 +392,7 @@ e509b2f35c3a748c3b1314d453776243e2090042a39a29a0b626ab24b138f1cdb43b5b0fc28ff2a4
 fd264718fb46feb7d1d4bf60a0f194bf2170dc82095924873e0d98ec41596a8247fae7040cbeeb6d633eab3be864f47b18300c71a700693840748ba121162cf7  cpday11-duranium-no-timeout.conf
 0c3030d71ed6418bb3c852908bb3083c7be7679e6f8521fee79d4f9a563862cacc15a6daadf982151979f503e000e2e1efe7e3a5c50878e00d05072b7d0ec180  cpday11-duranium-ota.pub.asc
 6995a779a3bac0b00076681d9f9657e63e65ae3eb979698ce399053e62673e85563278b34e2eb24d10ce3425863b35f1a153e3c37bfca8e8c2ca62954c1799ee  cpday11-firstboot-oobe.conf
+2879bb511ccc0eddb14630fe29641bdbb7530dfd4336629c05f4e9da1535d53ba196a3a390a3e10fc886f018a2d2b90d93e56d971b65ee504d6ec9670bfc0abd  cpday11-gps-fw.tar.xz
 c689402c64c12f1b3c45fcd9ce2851eb62e6e2623f79c59c51c4ee51f5dfd578368a023984065af123e7f94eb59fa2510702a0a85db208f0938752654e4c42ca  cpday11-mark-boot-successful.service
 8fd4c388b808625ce4d08dd96d8ff50e9d8c9f3b799dbb1ab9b4496302cfb27b915e3388de122d4eeed12a446c438775b4866a98d73c1a38889b46e499d447d6  cpday11-modem-launch
 ea643552792591f0fc4350d6e5e4480bab1c0a6d2bced8cd97fb5b21e8c79065e1de4243c24948044cee4caff7c4ed37e21b0492c5344084ef2fb5ce037f4fcd  cpday11-ota-source.conf
@@ -373,9 +400,13 @@ ea643552792591f0fc4350d6e5e4480bab1c0a6d2bced8cd97fb5b21e8c79065e1de4243c2494804
 9e43256b8198ff745a4cf84ce0a2921d63b8d623c312f845bf2f71a2e6642a179e75686675be9b495b0dd7e1fd084155b6e31cd4e76ed90877f75780373b503e  cpday11-super-loop.service
 c3c6c4acea2d84fc6f9aaeb80a3873594ce96339a48ea0f650df04ff61b10a4cc04bb5bad4f33ccc612664ae7d0500e5f5d83e8783e287a3d36a9375b71f8986  cpday11-systemd-firstboot.conf
 8152067b2e13a075f29b21d3c2a17fd34bd7f04f3aad34b92a31b03a7664ba098cc6c0a87395196acd3ef50ecb6066a8ebe9af73e1c5b96b0c1de105b64c47cb  cpday11-sysupdate-target.conf
+70f821d9c2d7966548aeffd84ba7807b9e7f9f6942528f3d07eb4664898badf8edf1cbe347ba2d2106fcdb5d158220433bb55a29b5685891782e2671021115be  cpday11-usb-awake-sync
+7003bb75d0f89ac6845a222f5a5186ab6aeb7f650c67b0cb5d17aee6dee3e0c105123f4e87244bec4118171489af7ac4958c63eac2db334fd3da0d708acd23ad  cpday11-usb-awake-sync.service
+b296121de257dba71a6fcb66a5eb125b4eca774e967e22a9978e1ac75ac6407c7e5eec479f77f1524f5ed7a91731a72533c374f5469ea44f38a7c6f6c3b00094  cpday11-usb-awake.service
 e5deadeee0e1524861461cc5041932e5228dbc1152a8acf610de7c4980d85311e936dadc89188632386991e064b581036c78fb3a3274b6e859e6e84ad275434f  cpday11-usb-devmode.conf
 7080fe53e07bbee276419f1ab36df200f9ebb51f322b52514c8406f736ebe816e67e8c28f39ca6f31e07d2d78d39acbbb50b209db200c2ae7df4f1b50a1ed327  cpday11-userdata-init
 2b4090bf839ad92f40b20a62ffbb0cdacca85711dbe8a46030c004f7728363360dadf9db43427e74e2d0e55582af0147c79c6305c97f62bdf30d918baf6c4295  cpday11-userdata-init.service
+fd267267abcf818d5a493d66725f4b5bf2c75a780ea3df848eb15cadf901d970e3c167948388047182ffbd229ed002082a4712bd83c81b6bd7f29babd77518c6  cpday11-venc-fw.tar.xz
 f4121f96428338f7f4e8de762ff1bcdc24fef1b5c9682bd1e5fa7599d9cf99caa6d341c30996d357d9edffbd353c66a7138bc43e187283ae7c345e9f0a5620c2  deviceinfo
 a5627af1912c3479040d42fcf594bbde6102c3184942220fae563ecd2a6c34636ce9d94fc4a0a59ab270d7f81f1f68faa87a3b438e9b149e522504902a00073e  feedbackd-coolpad-cpday11.json
 0ae66fa9011a5cbdefbb6686386fc2bf8514930791f97c6ca76ff09bf866f3748e5ddc2a4ba9ec01ee57514b5b3931494e25dd846b9e33380d5feb5f870a732a  keepassxc.ini
