@@ -111,10 +111,10 @@ index a892c5f..77e0e36 100644
      c = Chip()
      print("ioctl co_clock=%s rtc=%s" % (c.ioctl(IOC_CO_CLOCK), c.ioctl(IOC_RTC)))
 diff --git a/opengps/gpscfg.py b/opengps/gpscfg.py
-index c5b3d5d..800054a 100644
+index c5b3d5d..7452d86 100644
 --- a/opengps/gpscfg.py
 +++ b/opengps/gpscfg.py
-@@ -28,12 +28,35 @@ TUNING = {          # stock mnld defaults; optional
+@@ -28,12 +28,37 @@ TUNING = {          # stock mnld defaults; optional
  }
  
  
@@ -140,10 +140,13 @@ index c5b3d5d..800054a 100644
 +def build(minimal=False, fw=None, chip=None):
      f = [0] * 53
      f[0] = 0x001A                   # sub-command id
-     f_upd = dict(REQUIRED)
-     if not minimal:
-         f_upd.update(TUNING)
 +    sel = chip or detect_chip(fw)
+     f_upd = dict(REQUIRED)
+-    if not minimal:
++    # MT6755 TUNING (MT6625L RF) clobbers MT6631 shared Wi-Fi/BT RF on MT6789;
++    # MT6789 uses the minimal required FE08 fields so GPS coexists cleanly with Wi-Fi/BT.
++    if not minimal and sel == "mt6755":
+         f_upd.update(TUNING)
 +    if sel in CHIP_OVERRIDES:
 +        f_upd.update(CHIP_OVERRIDES[sel])
 +    if fw is not None:

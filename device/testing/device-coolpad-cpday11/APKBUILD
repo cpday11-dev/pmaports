@@ -3,7 +3,7 @@ maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=device-coolpad-cpday11
 pkgdesc="Coolpad CPDAY11"
 pkgver=1
-pkgrel=32
+pkgrel=33
 url="https://github.com/cpday11-dev/docs"
 license="MIT"
 arch="aarch64"
@@ -17,7 +17,7 @@ depends="
 	modemmanager>=1.25.95_git20261117-r4
 	nura-tricks
 	opencore-amr
-	opengps-mtk
+	opengps-mtk>=0_git20261110-r1
 	postmarketos-base
 	python3
 	util-linux-misc
@@ -371,7 +371,7 @@ c891b5ecbd4d16574b7e18507470958ffb7d745fc51ddf7c702fa9395cf4bf26cf3ada6e956728fe
 3a3b6bc2544bbce7e988757848bd5affebff2ce62bc60e3f99a0ccf5f2a2537a0b637d72eab93a47b3b20a72390a56e88391f6fe4fddd30ff653d1bfcaadbf7e  80-device-coolpad-cpday11.preset
 af49430e25a806c0a570717a228a6d833a755eab64254ec61e582e32e8209152543591ec82d53d1bda35575e278b45596eec9085efa3ed1e77e50e2d6c9cffa1  85-device-coolpad-cpday11-duranium-initrd.preset
 2fa240009086c2e055638324d72fde0f0287174c0e89edb830d42024b1d7bb68cf8ad31ce17b5d63f65fee82d9041132d168662eac456c70503b839400af9f34  85-device-coolpad-cpday11-duranium.preset
-5dd4fc0fa4471ba2943a3f3f1da40c7d4325917adb479defe14a6dd97a1cb35cc3c7a85c5b90f7f754f16f134028ae40a809849c5bd50c268caeaee353aa7383  90-cpday11-opengps.conf
+ebb29b1d7fb81850f8a1eadfae6aaca99dbf9be4c82fd8e617f78393078ca06e9770e80820a821dff661ce4fda9801ca553c5fcf1657db3dc3d1618f783d68b4  90-cpday11-opengps.conf
 4c70e11f6637dc702d1544bc2bc2aa2395dec3b34a6ed2fb9c22ea9200855b0fab1690d0df0139dc1b459110456ab61bdf9dcb9f781158f7533259193169cfb3  90-cpday11-super.rules
 7dc58141c7555e868415d7f1b91c41868bba8ec8a814b72d1811743b83ebddba0b008e669922b4020ea80876beaeb78a273d1cae1d52a144fbf712dbdf20fd03  95-cpday11-usb-awake.rules
 9b11187096998f781b0670f55bca103b723cc95d3628bc776725ddbda1f8cb74865f1171b423ac953e8c0c2cc7d9e75cda3d229b1eae61b9d0f8090fc3527dc6  99-cpday11-usb-mac.conf
