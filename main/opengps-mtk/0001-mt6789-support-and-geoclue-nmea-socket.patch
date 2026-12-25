@@ -67,7 +67,7 @@ index 492a345..e63ebd3 100644
      open(dst, "wb").write(img)
      print("%s: %d bytes at offset %d (%s) -> %s" % (src, len(img), off, desc, dst))
 diff --git a/opengps/fwload.py b/opengps/fwload.py
-index a892c5f..77e0e36 100644
+index a892c5f..1c22e5a 100644
 --- a/opengps/fwload.py
 +++ b/opengps/fwload.py
 @@ -21,6 +21,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,7 +91,7 @@ index a892c5f..77e0e36 100644
  
  
  class Chip:
-@@ -79,14 +93,15 @@ class Chip:
+@@ -79,23 +93,24 @@ class Chip:
  
  def main():
      ap = argparse.ArgumentParser()
@@ -110,20 +110,53 @@ index a892c5f..77e0e36 100644
      t0 = time.monotonic()
      c = Chip()
      print("ioctl co_clock=%s rtc=%s" % (c.ioctl(IOC_CO_CLOCK), c.ioctl(IOC_RTC)))
+     print("config  -> ack %s" % c.request(0xFE08, cfg, 0xFE31).payload.hex(" "))
+-    n = (len(fw) + CHUNK - 1) // CHUNK
+-    for i in range(n):
++    chunks = gpscfg.split_chunks(fw, CHUNK)
++    for i, ch in enumerate(chunks):
+         idx = (i + 1).to_bytes(2, "little")
+-        c.request(0xFE0C, idx + fw[i * CHUNK:(i + 1) * CHUNK], 0xFE32, timeout=1.0, match=idx)
+-    print("firmware %d bytes in %d chunks, all acked (%.0f ms)" % (len(fw), n, (time.monotonic() - t0) * 1e3))
++        c.request(0xFE0C, idx + ch, 0xFE32, timeout=1.0, match=idx)
++    print("firmware %d bytes in %d chunks, all acked (%.0f ms)" % (len(fw), len(chunks), (time.monotonic() - t0) * 1e3))
+     c.send(0xFE05, bytes.fromhex("3200000100"))
+     f = c.wait(0xFE42, 2.0)
+     print("start   -> FE42 after %.0f ms: GPS core firmware running" % ((time.monotonic() - t0) * 1e3))
 diff --git a/opengps/gpscfg.py b/opengps/gpscfg.py
-index c5b3d5d..7452d86 100644
+index c5b3d5d..6ad9cc6 100644
 --- a/opengps/gpscfg.py
 +++ b/opengps/gpscfg.py
-@@ -28,12 +28,37 @@ TUNING = {          # stock mnld defaults; optional
+@@ -28,12 +28,78 @@ TUNING = {          # stock mnld defaults; optional
  }
  
  
 -def build(minimal=False):
++# Stock MT6789 (MT6631 A-die, 26 MHz co-clock) FE08 0x001A defaults from stock
++# vendor/lib64/libmnl.so (_BootDSP_UART_V2). Note: u16[51] MUST stay 1 (bit 2 = 0x0004
++# cleared) — setting bit 2 (present in MT6755's 0x4D4C padding) immediately knocks
++# MT6631 shared Wi-Fi (wlan0) offline.
++TUNING_MT6789 = {
++    3: 451, 4: 677, 7: 0x8C4C,
++    14: 5, 15: 157, 16: 0x3C6F, 17: 0x8988, 18: 0, 19: 2,
++    20: 220, 21: 193, 22: 40, 23: 19036, 24: 30, 25: 14277, 26: 40, 27: 19036,
++    28: 25999,     # 26 MHz reference clock in kHz (-1)
++    29: 7,         # MT6789 wideband/multi-GNSS RF mode
++    30: 1,         # co-clock flag (COMBO_IOC_CO_CLOCK_FLAG == 1)
++    31: 40, 32: 255, 33: 128, 34: 71, 35: 100, 36: 80, 37: 216, 38: 80, 39: 187, 40: 3,
++    41: 60, 42: 0, 43: 0, 44: 136, 45: 2, 46: 251,
++    48: 0x6789,    # MT6789 SoC ID
++    49: 0x0AFF,    # DSP rev 0x0A + eLNA_pin 0xFF (matches stock wmt_drv/mnld on CPDAY11)
++    51: 1,         # L1-only mode (bit 2 cleared for MT6631 Wi-Fi/BT coexistence)
++    52: 0x4F4E,
++}
++
++
 +# Per-chip DSP load/entry/seed parameters from stock libmnl.so 8-byte DSP headers:
 +#   u16[8] = load address, u16[9] = entry address, u16[10] = cipher/version seed, u16[11] = chunk count
 +CHIP_OVERRIDES = {
 +    "mt6755": {8: 0x8000, 9: 0x8004, 10: 0x007B, 11: 44},
-+    "mt6789": {8: 0x6400, 9: 0x6404, 10: 0x01C8, 11: 52},       # MOET_L1_DSP_0007_0115 (71832 B)
++    "mt6789": {8: 0x6400, 9: 0x6404, 10: 0x01C8, 11: 66},       # MOET_L1_DSP_0007_0115 (71832 B, 66 split chunks)
 +    "mt6789_c": {8: 0x6400, 9: 0x6404, 10: 0x0001, 11: 51},     # MOET_L1_DSP_0008_C162 (70410 B)
 +}
 +
@@ -137,28 +170,54 @@ index c5b3d5d..7452d86 100644
 +    return "mt6755"
 +
 +
++def split_chunks(fw, chunk=1400, chip=None):
++    """Split DSP firmware into FE0C payloads.
++
++    On MT6789, stock libmnl.so splits any full 1400-byte chunk containing >= 14
++    STP-escaped bytes (0xDE or 0xAA) into two 700-byte halves so the escaped
++    frame never overflows the DSP boot ROM receive buffer (71832 B -> 66 chunks).
++    """
++    sel = chip or detect_chip(fw)
++    out = []
++    for off in range(0, len(fw), chunk):
++        c = fw[off:off + chunk]
++        if sel.startswith("mt6789") and len(c) == chunk and sum(1 for b in c if b in (0xDE, 0xAA)) >= 14:
++            half = chunk // 2
++            out.append(c[:half])
++            out.append(c[half:])
++        else:
++            out.append(c)
++    return out
++
++
 +def build(minimal=False, fw=None, chip=None):
      f = [0] * 53
      f[0] = 0x001A                   # sub-command id
 +    sel = chip or detect_chip(fw)
      f_upd = dict(REQUIRED)
--    if not minimal:
-+    # MT6755 TUNING (MT6625L RF) clobbers MT6631 shared Wi-Fi/BT RF on MT6789;
-+    # MT6789 uses the minimal required FE08 fields so GPS coexists cleanly with Wi-Fi/BT.
-+    if not minimal and sel == "mt6755":
-         f_upd.update(TUNING)
+     if not minimal:
+-        f_upd.update(TUNING)
++        if sel.startswith("mt6789"):
++            f_upd.update(TUNING_MT6789)
++        elif sel == "mt6755":
++            f_upd.update(TUNING)
 +    if sel in CHIP_OVERRIDES:
 +        f_upd.update(CHIP_OVERRIDES[sel])
 +    if fw is not None:
-+        f_upd[11] = (len(fw) + 1399) // 1400
++        f_upd[11] = len(split_chunks(fw, chip=sel))
      for k, v in f_upd.items():
          f[k] = v
      return struct.pack("<53H", *f)
 diff --git a/opengps/ogps.py b/opengps/ogps.py
-index f1b02b4..dc34347 100644
+index f1b02b4..f16a6dc 100644
 --- a/opengps/ogps.py
 +++ b/opengps/ogps.py
-@@ -13,7 +13,7 @@ import argparse, calendar, collections, math, multiprocessing as mp, os, struct,
+@@ -9,11 +9,11 @@ time, one FE02 per satellite with a known orbit (predicted transmit time + Doppl
+ autonomous-search lists, housekeeping. Measurements (FE29) feed an EKF (pvt.py); orbits come from
+ IGS broadcast files or are decoded from the satellites (navmsg.py). See README.md.
+ """
+-import argparse, calendar, collections, math, multiprocessing as mp, os, struct, sys, time
++import argparse, calendar, collections, math, multiprocessing as mp, os, struct, sys, threading, time
  import numpy as np
  import ephem, pvt, navmsg, gpscfg
  from stpgps import descramble
@@ -167,7 +226,23 @@ index f1b02b4..dc34347 100644
  
  INIT_FE05 = ["0a0000000000000000", "3200000000", "3600000000", "2a00000000", "3400000100",
               "0f0000e803", "1500000200", "1900000300"]
-@@ -61,6 +61,91 @@ class NmeaPty:
+@@ -23,12 +23,13 @@ OMIT = set()
+ def fe10(temp, c0, c1, tref=33438, step=800, valid=True):
+     """FE10: crystal (DCXO) frequency model as 3 points around the chip's temperature reading
+     `temp` (FE42 bytes 12-13): (temp-step, f), (temp, f), (temp+step, f), f = c0 + c1*(T - tref).
+-    Format: 01, then 3 x (T:u16, 0:u32, f:u16)."""
++    Format (stock libmnl.so): valid:u8, then 3 x (T_hi16:u16, T_lo16:u16, F_hi16:u16, F_lo16:u16)
++    where F is a signed 32-bit integer split into upper and lower 16-bit LE words."""
+     out = b"\x01" if valid else b"\x00"           # 00 = model not trusted (mnld cold start)
+     for d in (-step, 0, step):
+         T = temp + d
+         f = int(round(c0 + c1 * (T - tref)))
+-        out += struct.pack("<HIh", T & 0xFFFF, 0, f)
++        out += struct.pack("<HHHH", T & 0xFFFF, 0, (f >> 16) & 0xFFFF, f & 0xFFFF)
+     return out
+ 
+ 
+@@ -61,6 +62,91 @@ class NmeaPty:
                  pass
  
  
@@ -259,17 +334,27 @@ index f1b02b4..dc34347 100644
  def _ck(s):
      x = 0
      for ch in s:
-@@ -86,7 +171,7 @@ def nmea_sentences(gpst, lat, lon, h, svs, rms):
+@@ -84,22 +170,41 @@ def nmea_sentences(gpst, lat, lon, h, svs, rms):
+ 
+ 
  def fetch_brdc(dirn):
-     """today's IGS merged broadcast ephemeris from BKG (open access); returns path or None"""
+-    """today's IGS merged broadcast ephemeris from BKG (open access); returns path or None"""
++    """today's IGS merged broadcast ephemeris from BKG (open access); returns path or None.
++
++    Falls back to the newest cached BRDC file on disk if network download fails (e.g. when
++    started at boot before Wi-Fi/DNS comes up), instead of discarding a cached today file.
++    """
      import urllib.request
 -    tm = time.gmtime()
 +    os.makedirs(dirn, exist_ok=True)
++    cached = None
      for back in (0, 1):
          t = time.gmtime(time.time() - back * 86400)
          name = "BRDC00WRD_S_%04d%03d0000_01D_MN.rnx.gz" % (t.tm_year, t.tm_yday)
-@@ -94,11 +179,20 @@ def fetch_brdc(dirn):
+         url = "https://igs.bkg.bund.de/root_ftp/IGS/BRDC/%04d/%03d/%s" % (t.tm_year, t.tm_yday, name)
          dst = os.path.join(dirn, name)
++        if os.path.exists(dst) and cached is None:
++            cached = dst
          try:
              if not os.path.exists(dst) or time.time() - os.path.getmtime(dst) > 3600:
 -                urllib.request.urlretrieve(url, dst + ".part")
@@ -288,10 +373,201 @@ index f1b02b4..dc34347 100644
 +            except OSError:
 +                pass
              print("download %s failed: %s" % (url, ex), flush=True)
++    if cached:
++        print("broadcast ephemeris (cached fallback): %s" % cached, flush=True)
++        return cached
      return None
  
-@@ -587,6 +681,8 @@ class Daemon:
+ 
+@@ -114,9 +219,9 @@ def _batch_job(epochs, nav, q):
+ 
+ def bringup(c, fw, cfg):
+     c.request(0xFE08, cfg, 0xFE31)
+-    for i in range((len(fw) + CHUNK - 1) // CHUNK):
++    for i, ch in enumerate(gpscfg.split_chunks(fw, CHUNK)):
+         idx = (i + 1).to_bytes(2, "little")
+-        c.request(0xFE0C, idx + fw[i * CHUNK:(i + 1) * CHUNK], 0xFE32, timeout=1.0, match=idx)
++        c.request(0xFE0C, idx + ch, 0xFE32, timeout=1.0, match=idx)
+     c.send(0xFE05, bytes.fromhex("3200000100"))
+     return c.wait(0xFE42, 2.0)
+ 
+@@ -208,11 +313,17 @@ class Daemon:
+         self.job = None
+         self.last = {}                # sv -> last FE29 (locked or pulling in)
+         self.temp = 33438                 # chip temperature reading (FE42[12:14]); updated live
++        self.tref = None                  # crystal model temperature reference (live FE42 on MT6789)
++        self.chip = "mt6755"              # detected chip ("mt6755", "mt6789", "mt6789_c")
+         self.fe10_c0, self.fe10_c1 = 416.0, 0.475
+         self.fe01_drift = 0x0F8D
+         self.iono_votes = collections.Counter()
+         self.alm = navmsg.AlmanacStore()          # main() gives it a cache file
++        self.store = None                         # main() gives it a NavStore
+         self.coarse = None                        # cold start: coarse position (timezone), ECEF
++        self.brdc_dir = None                      # background BRDC refresh directory (when --download)
++        self.brdc_next_try = 0.0
++        self.brdc_pending = None                  # (thread, [rnx_or_none])
+ 
+     EPH_MAX_AGE = 4 * 3600                        # broadcast ephemerides are fitted for +-2 h
+ 
+@@ -239,18 +350,25 @@ class Daemon:
+         return out
+ 
+     def almanac_order(self):
+-        """cold start with an almanac and a coarse position: GPS PRNs by elevation there, those
+-        possibly above the horizon (coarse position: a few degrees) first"""
+-        if not self.alm.alm or self.coarse is None:
++        """cold start with an almanac or broadcast nav and a coarse position: GPS PRNs by
++        elevation there, those possibly above the horizon (coarse position: a few degrees) first"""
++        if self.coarse is None:
++            return None
++        nav_g = getattr(self, "nav", None)
++        nav_g = nav_g.get("G", {}) if nav_g else {}
++        if not self.alm.alm and not nav_g:
+             return None
+         t = now_gpst()
+-        an = self.alm.nav(t)
++        an = self.alm.nav(t) if self.alm.alm else {"G": {}}
+         els = []
+-        for prn in an["G"]:
+-            p = ephem.predict(an, "G", prn, t, tuple(self.coarse))
++        for prn in sorted(set(nav_g) | set(an["G"])):
++            if nav_g.get(prn):
++                p = ephem.predict(self.nav, "G", prn, t, tuple(self.coarse))
++            else:
++                p = ephem.predict(an, "G", prn, t, tuple(self.coarse))
+             if p and p["eph"]["health"] == 0:
+                 els.append((p["el"], prn))
+-        return [prn for el, prn in sorted(els, reverse=True) if el > -5]
++        return [prn for el, prn in sorted(els, reverse=True) if el > -5] or None
+ 
+     def update_clock(self, ms):
+         if self.T is None:
+@@ -311,15 +429,19 @@ class Daemon:
+         self.solve()
+         T, c = self.T, self.c
+         nxt = ms + 1000                            # epoch counter is 32 bit: hi16, lo16
+-        z1, _, _ = pvt.split_tx(T + 1.0)
++        z1_full = int(((T + 1.0) % 604800) // 1.5)
++        z1_hi, z1 = (z1_full >> 16) & 0xFFFF, z1_full & 0xFFFF
++        is_mt6789 = getattr(self, "chip", "mt6755").startswith("mt6789")
++        fe01_tail = b"\x00\x00\x00" if is_mt6789 else b"\x00\x00"
++        tref = self.tref if getattr(self, "tref", None) is not None else (self.temp if is_mt6789 else 33438)
+         c.send(0xFE00, struct.pack("<HH", nxt >> 16 & 0xFFFF, nxt & 0xFFFF))
+         if "fe10" not in OMIT:
+-            c.send(0xFE10, fe10(self.temp, self.fe10_c0, self.fe10_c1, valid=not self.cold))
++            c.send(0xFE10, fe10(self.temp, self.fe10_c0, self.fe10_c1, tref=tref, valid=not self.cold))
+         if "fe01" not in OMIT and self.cold:      # mnld cold start: time from the clock, no epoch
+-            c.send(0xFE01, struct.pack("<iHHH", -3, 0x1BB4, 0, 0) + bytes([0, 1, 0]) + z1.to_bytes(2, "little") + b"\0\0")
++            c.send(0xFE01, struct.pack("<iHHH", -3, 0x1BB4, 0, 0) + b"\x00" + struct.pack("<HH", z1_hi, z1) + fe01_tail)
+         elif "fe01" not in OMIT:                    # [4:6] = frequency uncertainty
+-          c.send(0xFE01, struct.pack("<iHHH", 0, self.fe01_drift, ms >> 16 & 0xFFFF, ms & 0xFFFF)
+-               + bytes([(0x16 + (ms >> 16)) & 0xFF, 1, 0]) + z1.to_bytes(2, "little") + b"\0\0")
++            c.send(0xFE01, struct.pack("<iHHH", 0, self.fe01_drift, ms >> 16 & 0xFFFF, ms & 0xFFFF)
++                   + bytes([(0x16 + (ms >> 16)) & 0xFF]) + struct.pack("<HH", z1_hi, z1) + fe01_tail)
+         svlist = []
+         if self.cold:
+             self.tail([], self.search_list())
+@@ -327,7 +449,10 @@ class Daemon:
+                 c.send(0xFE08, b"\x18\x00")
+             return
+         for prn, p in self.visible(T):
+-            z, hi, chips = pvt.split_tx(T - p["range"] / ephem.C + p["clk"])
++            tx_s = T - p["range"] / ephem.C + p["clk"]
++            z_full = int((tx_s % 604800) // 1.5)
++            z_hi = (z_full >> 16) & 0xFFFF
++            z, hi, chips = pvt.split_tx(tx_s)
+             dop = int(round(-p["rate"] / ephem.C * ephem.L1 + self.dop_off))
+             first = prn not in self.started
+             self.started.add(prn)
+@@ -336,7 +461,7 @@ class Daemon:
+             else:                      # (re)start acquisition each time the swept bin changes
+                 first = first or self.epochs % 3 == 0
+                 win, flags = ((0x192, 0x200), b"\x00\x00\x01\x00") if first else ((0x18C, 0x200), b"\x02\x00\x01\x00")
+-            c.send(0xFE02, bytes([prn, 1, 1, 0]) + struct.pack("<HBBHh", z, hi, 0, chips, dop)
++            c.send(0xFE02, bytes([prn, 1]) + struct.pack("<HHBBHh", z_hi, z, hi, 0, chips, dop)
+                    + struct.pack("<HH", *win) + flags)
+             svlist.append(bytes([prn, 1]))
+         if self.glonass:
+@@ -364,11 +489,12 @@ class Daemon:
+         if "fe03b" not in OMIT:
+             # FE03 sub 1 = autonomous search list (empty when every satellite is aided)
+             if search:
+-                c.send(0xFE03, bytes([1, 0x2E]) + b"".join(bytes([sv, 1]) for sv in search))
++                c.send(0xFE03, bytes([1, len(search)]) + b"".join(bytes([sv, 1]) for sv in search))
+             else:
+                 c.send(0xFE03, b"\x01\x00")
+         if self.epochs == 0 and "fe04" not in OMIT and not self.cold:   # mnld cold: no FE04
+-            c.send(0xFE04, b"\xff" * 28)
++            fe04_len = 56 if getattr(self, "chip", "mt6755").startswith("mt6789") else 28
++            c.send(0xFE04, b"\xff" * fe04_len)
+ 
+         if "fe08" not in OMIT:
+             c.send(0xFE08, bytes.fromhex("060010a8e803ffffffff"))
+@@ -493,7 +619,8 @@ class Daemon:
+             tmp = self.state + ".tmp"
+             with open(tmp, "w") as f:
+                 json.dump(dict(lat=lat, lon=lon, h=h, t=time.time(), fe10_c0=self.fe10_c0,
+-                               fe10_c1=self.fe10_c1, temp=self.temp), f)
++                               fe10_c1=self.fe10_c1, temp=self.temp,
++                               tref=self.tref if self.tref is not None else self.temp), f)
+             os.replace(tmp, self.state)
+             self.saved = len(self.fixes)
+         except OSError:
+@@ -569,6 +696,40 @@ class Daemon:
+             print(msg, flush=True)
+             self.log.write(msg + "\n")
+ 
++    def poll_brdc_refresh(self):
++        """non-blocking background BRDC refresh when boot ran before network came up"""
++        if not self.brdc_dir:
++            return
++        if self.brdc_pending is not None:
++            th, box = self.brdc_pending
++            if not th.is_alive():
++                self.brdc_pending = None
++                rnx = box[0]
++                if rnx:
++                    for sv, l in rnx["G"].items():
++                        self.nav["G"].setdefault(sv, []).extend(l)
++                    if rnx.get("R"):
++                        self.nav["R"] = rnx["R"]
++                    print("broadcast ephemeris refreshed: %d GPS satellites" % len(self.nav["G"]), flush=True)
++                    self.brdc_dir = None
++                else:
++                    self.brdc_next_try = time.monotonic() + 300.0
++            return
++        if time.monotonic() < self.brdc_next_try:
++            return
++        box = [None]
++        dirn = self.brdc_dir
++        def _worker():
++            try:
++                path = fetch_brdc(dirn)
++                if path and time.time() - os.path.getmtime(path) <= 7200:
++                    box[0] = ephem.load_rinex(path)
++            except Exception:
++                pass
++        th = threading.Thread(target=_worker, daemon=True)
++        th.start()
++        self.brdc_pending = (th, box)
++
+     def run(self, secs):
+         t0 = last_save = time.monotonic()
+         tty = sys.stdout.isatty()
+@@ -578,6 +739,7 @@ class Daemon:
+                 last_save = time.monotonic()
+                 if len(self.fixes) != getattr(self, "saved", 0):
+                     self.save_state()
++            self.poll_brdc_refresh()
+             f = self.c.recv(1.0)
+             if not f:
+                 continue
+@@ -585,8 +747,12 @@ class Daemon:
+             self.log.write("%.3f c %04x %s\n" % (time.time(), f.mtype, p.hex()))
+             if f.mtype == 0xFE42 and len(p) >= 14:
                  self.temp = p[12] | p[13] << 8
++                if self.tref is None:
++                    self.tref = self.temp
              if f.mtype == 0xFE2C:
                  ms = (p[0] | p[1] << 8) << 16 | (p[2] | p[3] << 8)
 +                if getattr(self, "nmea", None) and hasattr(self.nmea, "poll"):
@@ -299,7 +575,7 @@ index f1b02b4..dc34347 100644
                  self.on_epoch(ms)
                  if tty or self.locked != shown or self.epochs % 60 == 0:   # quieter under systemd
                      print("%s epoch ms=%6d locked=%d" % (time.strftime("%H:%M:%S"), ms, self.locked), flush=True)
-@@ -615,11 +711,12 @@ class Daemon:
+@@ -615,11 +781,12 @@ class Daemon:
  
  def main():
      ap = argparse.ArgumentParser()
@@ -313,7 +589,7 @@ index f1b02b4..dc34347 100644
      ap.add_argument("--state", default="/var/lib/opengps/last.json", help="last position (start-up hint)")
      ap.add_argument("--download", action="store_true", help="fetch today's IGS broadcast ephemeris (BKG) if --nav is not given")
      ap.add_argument("--nav", help="RINEX broadcast nav (optional: ephemerides are also decoded from the satellites)")
-@@ -634,8 +731,15 @@ def main():
+@@ -634,8 +801,15 @@ def main():
      ap.add_argument("--cold", action="store_true", help="cold start: no position needed; the chip searches the sky, orbits and time come from the satellites")
      ap.add_argument("--log", help="log every chip message and solver event here (large)")
      a = ap.parse_args()
@@ -331,7 +607,7 @@ index f1b02b4..dc34347 100644
      nav = navmsg.NavStore.load(a.ephcache)
      if not a.nav and a.download:
          a.nav = fetch_brdc(os.path.dirname(a.ephcache))
-@@ -662,19 +766,22 @@ def main():
+@@ -662,27 +836,40 @@ def main():
              print("no position (--pos or a last fix in --state): doing a cold start", flush=True)
          a.cold = True
          lat, lon, h = 0.0, 0.0, 0.0
@@ -341,12 +617,15 @@ index f1b02b4..dc34347 100644
 -        c = Chip()
 +    fw_path = a.fw or find_default_fw()
 +    fw = open(fw_path, "rb").read()
++    chip = gpscfg.detect_chip(fw)
 +    cfg = bytes.fromhex("".join(l.split("#")[0] for l in open(a.config))) if a.config else gpscfg.build(a.minimal, fw=fw)
++    f42 = None
 +    for attempt in range(15):    # wait for /dev/stpgps & CONNSYS bring-up, retry on missed reply
 +        c = None
          try:
+-            bringup(c, fw, cfg)
 +            c = Chip()
-             bringup(c, fw, cfg)
++            f42 = bringup(c, fw, cfg)
              break
 -        except TimeoutError as ex:
 -            print("bring-up failed (%s), retrying" % ex, flush=True)
@@ -362,7 +641,33 @@ index f1b02b4..dc34347 100644
      OMIT.update(x for x in a.debug_omit.split(",") if x)
      if "init05" not in OMIT:
          for hx in INIT_FE05:
-@@ -715,6 +822,8 @@ def main():
+             if a.cold and hx == "1900000300":      # mnld's cold init has no 0x19 word
+                 continue
+             c.send(0xFE05, bytes.fromhex(hx))
+-    print("GPS core up; driving it without mnld", flush=True)
++    print("GPS core up (%s); driving it without mnld" % chip, flush=True)
+     d = Daemon(c, nav, ephem.geo2ecef(lat, lon, h), open(a.log or os.devnull, "w", buffering=1))
++    d.chip = chip
++    if f42 is not None:
++        p42 = f42.payload if f42.mtype in PLAIN else descramble(f42.payload)
++        if len(p42) >= 14:
++            d.temp = p42[12] | p42[13] << 8
++    if a.download and (not a.nav or (os.path.exists(a.nav) and time.time() - os.path.getmtime(a.nav) > 7200)):
++        d.brdc_dir = os.path.dirname(a.ephcache) or "."
++        d.brdc_next_try = time.monotonic() + 30.0
+     if not a.cold:
+         d.prior = np.array(ephem.geo2ecef(lat, lon, h))      # last fix / --pos: a trusted prior
+     d.store = navmsg.NavStore(nav, a.ephcache)
+@@ -704,6 +891,8 @@ def main():
+             import json
+             st = json.load(open(a.state))
+             c0c1 = "%f,%f" % (st["fe10_c0"], st["fe10_c1"])
++            if "tref" in st or "temp" in st:
++                d.tref = int(st.get("tref", st["temp"]))
+         except (OSError, ValueError, KeyError):
+             c0c1 = "0,0.475"
+     d.fe10_c0, d.fe10_c1 = (float(x) for x in c0c1.split(","))
+@@ -715,6 +904,8 @@ def main():
          d.run(a.secs)
      finally:
          os.close(c.fd)
@@ -399,3 +704,193 @@ index ce17147..454eb85 100644
  RuntimeDirectoryPreserve=no
  Restart=on-failure
  RestartSec=15
+diff --git a/tests/test_mt6789.py b/tests/test_mt6789.py
+new file mode 100644
+index 0000000..b9d931b
+--- /dev/null
++++ b/tests/test_mt6789.py
+@@ -0,0 +1,184 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Unit tests for MT6789 CONNSYS GPS protocol fixes (FE08/FE0C/FE10/FE01/FE02/FE03/FE04/BRDC)."""
++import os
++import struct
++import sys
++import time
++import urllib.error
++import urllib.request
++
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "opengps"))
++import ephem  # noqa: E402
++import gpscfg  # noqa: E402
++import navmsg  # noqa: E402
++import ogps  # noqa: E402
++import sim  # noqa: E402
++
++
++class _FakeChip:
++    def __init__(self):
++        self.sent = []
++
++    def send(self, mtype, payload=b""):
++        self.sent.append((mtype, bytes(payload)))
++
++
++def test_mt6789_fe08_config_and_wifi_coex_guard():
++    cfg = gpscfg.build(minimal=False, chip="mt6789")
++    assert len(cfg) == 106
++    u = struct.unpack("<53H", cfg)
++    assert u[0] == 0x001A
++    assert u[7] == 0x8C4C
++    assert (u[8], u[9], u[10], u[11]) == (0x6400, 0x6404, 0x01C8, 66)
++    assert u[14] == 5 and u[28] == 25999
++    assert u[29] == 7 and u[30] == 1
++    assert u[48] == 0x6789
++    assert u[49] == 0x0AFF
++    # Regression guard: u16[51] bit 2 (0x0004) knocks MT6631 wlan0 offline
++    assert u[51] == 1 and (u[51] & 0x0004) == 0
++    assert u[52] == 0x4F4E
++
++    # MT6755 remains unchanged
++    u55 = struct.unpack("<53H", gpscfg.build(minimal=False, chip="mt6755"))
++    assert (u55[8], u55[9], u55[10], u55[11]) == (0x8000, 0x8004, 0x007B, 44)
++    assert u55[29] == 3 and u55[51] == 0x4D4C
++
++
++def test_mt6789_fe0c_split_chunks():
++    c0 = b"\x00" * 1400                          # 0 escaped bytes -> stays 1400
++    c1 = b"\xde" * 7 + b"\xaa" * 7 + b"\x11" * 1386   # 14 escaped bytes -> split 700+700
++    c2 = b"\xde" * 13 + b"\x22" * 1387           # 13 escaped bytes -> stays 1400
++    c3 = b"\xaa" * 20 + b"\x33" * 480            # trailing 500B chunk (<1400) -> stays 500
++    fw = c0 + c1 + c2 + c3
++
++    chunks = gpscfg.split_chunks(fw, chunk=1400, chip="mt6789")
++    assert [len(c) for c in chunks] == [1400, 700, 700, 1400, 500]
++    assert b"".join(chunks) == fw
++
++    # MT6755 must not split
++    chunks55 = gpscfg.split_chunks(fw, chunk=1400, chip="mt6755")
++    assert [len(c) for c in chunks55] == [1400, 1400, 1400, 500]
++    assert b"".join(chunks55) == fw
++
++    # build(fw=...) reflects the split chunk count in u16[11]
++    u = struct.unpack("<53H", gpscfg.build(fw=fw, chip="mt6789"))
++    assert u[11] == 5
++
++
++def test_fe10_signed32_negative_frequency():
++    # Regression test: old struct.pack("<HIh", T, 0, f) encoded negative f with F_hi16=0x0000
++    # (+61,765 Hz instead of -3,771 Hz on MT6789 temp=25500, tref=33438).
++    pkt = ogps.fe10(25500, 0.0, 0.475, tref=33438, step=800, valid=True)
++    assert len(pkt) == 25 and pkt[0] == 1
++    expected_f = [int(round(0.475 * (25500 + d - 33438))) for d in (-800, 0, 800)]
++    for i, exp in enumerate(expected_f):
++        t_hi, t_lo, f_hi, f_lo = struct.unpack_from("<HHHH", pkt, 1 + i * 8)
++        assert t_hi == (25500 + (-800, 0, 800)[i]) and t_lo == 0
++        f_s32 = struct.unpack("<i", struct.pack("<HH", f_lo, f_hi))[0]
++        assert f_hi == 0xFFFF
++        assert f_s32 == exp
++
++    # Positive frequency keeps F_hi16=0x0000
++    pkt_pos = ogps.fe10(25500, 416.0, 0.475, tref=25500, step=800, valid=True)
++    for i, d in enumerate((-800, 0, 800)):
++        _, _, f_hi, f_lo = struct.unpack_from("<HHHH", pkt_pos, 1 + i * 8)
++        f_s32 = struct.unpack("<i", struct.pack("<HH", f_lo, f_hi))[0]
++        assert f_hi == 0x0000 and f_s32 == int(round(416.0 + 0.475 * d))
++
++
++def test_fe01_fe02_32bit_z_count_fe03_count_and_fe04_len():
++    nav = sim.constellation()
++    # Pick a Saturday timestamp where z_full >> 16 == 5 (not hardcoded 1!)
++    week0 = (sim.T0 // 604800) * 604800
++    t_sat = week0 + 580000.0
++    # Shift nav toe_g so satellites are fresh at t_sat
++    sat_nav = {"G": {}, "R": {}}
++    for prn, eps in nav["G"].items():
++        e = dict(eps[0])
++        e["toe_g"] = t_sat
++        e["toe"] = t_sat % 604800
++        e["toc"] = t_sat
++        sat_nav["G"][prn] = [e]
++
++    chip = _FakeChip()
++    d = ogps.Daemon(chip, sat_nav, sim.RX, open(os.devnull, "w"))
++    d.chip = "mt6789"
++    d.cold = False
++    d.glonass = False
++    d.temp = 25300
++    d.tref = 25300
++    d.T = t_sat
++    d.ms = 1000
++    d.on_epoch(2000)
++
++    by_id = {}
++    for mid, pl in chip.sent:
++        by_id.setdefault(mid, []).append(pl)
++
++    # FE01: 18 bytes on MT6789, with real z1_hi == 5
++    fe01 = by_id[0xFE01][0]
++    assert len(fe01) == 18
++    z1_exp = int(((t_sat + 2.0) % 604800) // 1.5)
++    z1_hi, z1_lo = struct.unpack_from("<HH", fe01, 11)
++    assert (z1_hi << 16) | z1_lo == z1_exp
++    assert z1_hi == 5
++
++    # FE02: real z_hi == 5 (not hardcoded 1)
++    assert 0xFE02 in by_id and len(by_id[0xFE02]) >= 4
++    for pl in by_id[0xFE02]:
++        assert len(pl) == 20
++        z_hi, z_lo = struct.unpack_from("<HH", pl, 2)
++        assert z_hi == 5
++        assert abs(((z_hi << 16) | z_lo) - z1_exp) <= 2
++
++    # FE04: 56 bytes on MT6789
++    assert len(by_id[0xFE04][0]) == 56
++
++    # Cold mode FE03 sub 1: byte[1] equals len(search), not hardcoded 0x2E
++    chip2 = _FakeChip()
++    d2 = ogps.Daemon(chip2, sat_nav, sim.RX, open(os.devnull, "w"))
++    d2.chip = "mt6789"
++    d2.cold = True
++    d2.temp = 25300
++    d2.tref = 25300
++    d2.T = t_sat
++    d2.ms = 1000
++    d2.on_epoch(2000)
++    fe03_sub1 = [pl for mid, pl in chip2.sent if mid == 0xFE03 and pl[0] == 1][0]
++    assert fe03_sub1[1] == (len(fe03_sub1) - 2) // 2
++    assert fe03_sub1[1] != 0x2E
++
++
++def test_fetch_brdc_falls_back_to_stale_cache_on_network_error(tmp_path, monkeypatch):
++    t = time.gmtime(time.time())
++    today_name = "BRDC00WRD_S_%04d%03d0000_01D_MN.rnx.gz" % (t.tm_year, t.tm_yday)
++    today_path = tmp_path / today_name
++    today_path.write_bytes(b"cached-today")
++    old = time.time() - 7200  # >3600s old so fetch_brdc attempts refresh
++    os.utime(today_path, (old, old))
++
++    def _fail(*args, **kwargs):
++        raise urllib.error.URLError("offline")
++
++    monkeypatch.setattr(urllib.request, "urlopen", _fail)
++    got = ogps.fetch_brdc(str(tmp_path))
++    assert got == str(today_path)
++
++
++def test_almanac_order_uses_nav_when_almanac_empty():
++    nav = sim.constellation()
++    d = ogps.Daemon.__new__(ogps.Daemon)
++    d.alm = navmsg.AlmanacStore()
++    d.nav = nav
++    d.coarse = np.array(ephem.geo2ecef(48.85, 2.35, 0))
++    ogps.now_gpst, saved = (lambda: sim.T0), ogps.now_gpst
++    try:
++        order = d.almanac_order()
++    finally:
++        ogps.now_gpst = saved
++    assert order is not None and len(order) >= 6
++    up = [prn for prn in nav["G"] if ephem.predict(nav, "G", prn, sim.T0, sim.RX)["el"] > 10]
++    assert set(up) <= set(order[:len(up) + 3])

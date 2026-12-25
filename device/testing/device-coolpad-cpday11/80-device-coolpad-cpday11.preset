@@ -3,6 +3,8 @@ enable cpday11-display-init.service
 enable ccci-fsd.service
 enable ccci-audd.service
 enable mtk-imsd.service
+enable mtk-imsd-sim2.service
+enable mtk-euicc-atd.service
 enable cpday11-apn-autoprov.service
 enable cpday11-usb-awake-sync.service
 enable opengps.service

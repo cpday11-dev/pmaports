@@ -3,7 +3,7 @@ maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=device-coolpad-cpday11
 pkgdesc="Coolpad CPDAY11"
 pkgver=1
-pkgrel=33
+pkgrel=36
 url="https://github.com/cpday11-dev/docs"
 license="MIT"
 arch="aarch64"
@@ -13,12 +13,15 @@ depends="
 	android-tools
 	iproute2
 	linux-postmarketos-mediatek-g99
+	lpa-gtk
+	lpac
 	mesa-vulkan-panfrost>=999927.0.0_git20261216-r0
-	modemmanager>=1.25.95_git20261117-r4
+	modemmanager>=1.25.95_git20261117-r6
 	nura-tricks
 	opencore-amr
 	opengps-mtk>=0_git20261110-r1
 	postmarketos-base
+	py3-gobject3
 	python3
 	util-linux-misc
 	vo-amrwbenc
@@ -37,6 +40,7 @@ makedepends="
 "
 subpackages="$pkgname-systemd $pkgname-duranium:duranium"
 source="
+	00_ims.nft
 	10-cpday11-sleep.conf
 	15-mtk-wifi.conf
 	50-mt6789-alsa.conf
@@ -50,6 +54,8 @@ source="
 	95-cpday11-usb-awake.rules
 	99-cpday11-usb-mac.conf
 	ModemManager-mtk-ccci.conf
+	apns-conf-overlay.xml
+	apns-conf.xml.xz
 	aw88395_acf.bin
 	ccci-audd.service
 	ccci-fsd.service
@@ -65,11 +71,13 @@ source="
 	cpday11-duranium-boot.mount
 	cpday11-duranium-no-timeout.conf
 	cpday11-duranium-ota.pub.asc
+	cpday11-esim
 	cpday11-firstboot-oobe.conf
 	cpday11-gps-fw.tar.xz
 	cpday11-mark-boot-successful.service
 	cpday11-modem-launch
 	cpday11-ota-source.conf
+	cpday11-powerdevil-no-ddcutil.conf
 	cpday11-super-attach
 	cpday11-super-loop.service
 	cpday11-systemd-firstboot.conf
@@ -81,6 +89,8 @@ source="
 	cpday11-userdata-init
 	cpday11-userdata-init.service
 	cpday11-venc-fw.tar.xz
+	cpday11_lpa_gtk_at.pth
+	cpday11_lpa_gtk_at.py
 	deviceinfo
 	feedbackd-coolpad-cpday11.json
 	keepassxc.ini
@@ -92,6 +102,9 @@ source="
 	mark-boot-successful
 	mimeapps.list
 	modules-initfs
+	mtk-euicc-atd
+	mtk-euicc-atd.service
+	mtk-imsd-sim2.service
 	mtk-imsd.py
 	mtk-imsd.service
 	mtk_volte_rtp.c
@@ -179,6 +192,8 @@ package() {
 		-t "$pkgdir/usr/lib/systemd/system-preset/"
 	install -Dm644 "$srcdir/plasma-mobile-locale.conf" \
 		"$pkgdir/usr/lib/systemd/system/plasma-mobile.service.d/20-locale.conf"
+	install -Dm644 "$srcdir/cpday11-powerdevil-no-ddcutil.conf" \
+		"$pkgdir/usr/lib/systemd/user/plasma-powerdevil.service.d/60-cpday11-no-ddcutil.conf"
 
 	install -Dm644 "$srcdir/feedbackd-coolpad-cpday11.json" \
 		"$pkgdir/usr/share/feedbackd/themes/coolpad,cpday11.json"
@@ -278,6 +293,15 @@ package() {
 		"$pkgdir/usr/lib/$pkgname/mtk-imsd.py"
 	install -Dm644 "$srcdir/smspdu.py" \
 		"$pkgdir/usr/lib/$pkgname/smspdu.py"
+	install -Dm755 "$srcdir/mtk-euicc-atd" \
+		"$pkgdir/usr/lib/$pkgname/mtk-euicc-atd"
+	install -Dm755 "$srcdir/cpday11-esim" \
+		"$pkgdir/usr/bin/cpday11-esim"
+	_pydir="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+	install -Dm644 "$srcdir/cpday11_lpa_gtk_at.py" \
+		"$pkgdir${_pydir}/cpday11_lpa_gtk_at.py"
+	install -Dm644 "$srcdir/cpday11_lpa_gtk_at.pth" \
+		"$pkgdir${_pydir}/cpday11_lpa_gtk_at.pth"
 	mkdir -p "$pkgdir/usr/bin"
 	ln -sf "/usr/lib/$pkgname/mtk-imsd.py" "$pkgdir/usr/bin/mtk-imsd"
 	install -Dm644 "$srcdir/ccci-fsd.service" \
@@ -286,10 +310,27 @@ package() {
 		-t "$pkgdir/usr/lib/systemd/system/"
 	install -Dm644 "$srcdir/mtk-imsd.service" \
 		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/mtk-imsd-sim2.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
+	install -Dm644 "$srcdir/mtk-euicc-atd.service" \
+		-t "$pkgdir/usr/lib/systemd/system/"
 	install -Dm644 "$srcdir/cpday11-apn-autoprov.service" \
 		-t "$pkgdir/usr/lib/systemd/system/"
 	install -Dm644 "$srcdir/ModemManager-mtk-ccci.conf" \
 		"$pkgdir/usr/lib/systemd/system/ModemManager.service.d/20-mtk-ccci.conf"
+	install -Dm644 "$srcdir/00_ims.nft" \
+		"$pkgdir/etc/nftables.d/00_ims.nft"
+	install -Dm644 "$srcdir/apns-conf-overlay.xml" \
+		"$pkgdir/usr/share/$pkgname/apns-conf-overlay.xml"
+	if [ -f "$srcdir/apns-conf.xml" ]; then
+		install -Dm644 "$srcdir/apns-conf.xml" \
+			"$pkgdir/usr/share/$pkgname/apns-conf.xml"
+	else
+		python3 -c 'import lzma, shutil, sys; shutil.copyfileobj(lzma.open(sys.argv[1], "rb"), open(sys.argv[2], "wb"))' \
+			"$srcdir/apns-conf.xml.xz" "$builddir/apns-conf.xml"
+		install -Dm644 "$builddir/apns-conf.xml" \
+			"$pkgdir/usr/share/$pkgname/apns-conf.xml"
+	fi
 }
 
 duranium() {
@@ -363,12 +404,13 @@ duranium() {
 }
 
 sha512sums="
+190b3a929d8ab08e4d18c7154bac7087cd16291a57aa24a887be1f331d03f295e5c59b68aca567bc562410f0146d5e0676cf137b13d50031bccfd943f8e52fec  00_ims.nft
 2c3e14b9a7cbdcedd18e8a1933eb69d44f29ef7a43b93d195c4f7d273249bf4ef9983f2c0aa4d53fb82889ac692bd017ff5e1a49fc5b828509ad381c5cb7f8d1  10-cpday11-sleep.conf
 80d02a41ede9459c53642181a3d4aedbef2adbc3bb0f5d4d3d896cf8f3a1ab72e57f88184e003040a82a8e7b124c0cca5de11a6e192e31bcdc9a7db247aca50a  15-mtk-wifi.conf
 c891b5ecbd4d16574b7e18507470958ffb7d745fc51ddf7c702fa9395cf4bf26cf3ada6e956728fe9410c1c260870cbcfadd9d7652c56deffc42646fa703ec62  50-mt6789-alsa.conf
 301588782511bb48d99c953db1773df523cbdfa7095dcb25dbc306d0d89c715fcbc36e961aae89e256cbe66efeb2797cb7d583b4aaf70300a6adcfd7e44ee9fe  50-mt6789-latency.conf
 5a4cac488ac072f49ca7ec380617d823cbf454c02dc28fd6d30920adc77eb5e6f348a713196c76b3f4b446b10328786882b3a9963c1cd3aa4651ebe4aabb493f  50-mt6789.pa
-3a3b6bc2544bbce7e988757848bd5affebff2ce62bc60e3f99a0ccf5f2a2537a0b637d72eab93a47b3b20a72390a56e88391f6fe4fddd30ff653d1bfcaadbf7e  80-device-coolpad-cpday11.preset
+40814eb2cb6452036dabef677126dc50c3c2c271e4e466b0a16da1153d3caeffb6a2e001145a86f4fced350e25176ca478365ebac1e26d1e56e8ff6d586c912f  80-device-coolpad-cpday11.preset
 af49430e25a806c0a570717a228a6d833a755eab64254ec61e582e32e8209152543591ec82d53d1bda35575e278b45596eec9085efa3ed1e77e50e2d6c9cffa1  85-device-coolpad-cpday11-duranium-initrd.preset
 2fa240009086c2e055638324d72fde0f0287174c0e89edb830d42024b1d7bb68cf8ad31ce17b5d63f65fee82d9041132d168662eac456c70503b839400af9f34  85-device-coolpad-cpday11-duranium.preset
 ebb29b1d7fb81850f8a1eadfae6aaca99dbf9be4c82fd8e617f78393078ca06e9770e80820a821dff661ce4fda9801ca553c5fcf1657db3dc3d1618f783d68b4  90-cpday11-opengps.conf
@@ -376,13 +418,15 @@ ebb29b1d7fb81850f8a1eadfae6aaca99dbf9be4c82fd8e617f78393078ca06e9770e80820a821df
 7dc58141c7555e868415d7f1b91c41868bba8ec8a814b72d1811743b83ebddba0b008e669922b4020ea80876beaeb78a273d1cae1d52a144fbf712dbdf20fd03  95-cpday11-usb-awake.rules
 9b11187096998f781b0670f55bca103b723cc95d3628bc776725ddbda1f8cb74865f1171b423ac953e8c0c2cc7d9e75cda3d229b1eae61b9d0f8090fc3527dc6  99-cpday11-usb-mac.conf
 7b21c12b7c1814a3b984d4d7e274702b7527e4d00e9e5e42e1124eb17560534098a850fa5c3b0b95fdca5bedd6697df9c999e7754cfeb0e07c33d8c16ec6ab3c  ModemManager-mtk-ccci.conf
+48499c539b97a2f2ff6460ad8a089db90a977681c5dfca4d549a9913118c8ba8f16da0e693c34935ab9a24a7732ab0bee510aa294374fcc86c9d421c37d33aad  apns-conf-overlay.xml
+1450337eae92e789a173f5e5085cfdf50d9effad2dc0d960e3c3340e59781acc833547fdf00b0b0c7b10b6895a67117395eefd22507e13002aaba9ad2cbf673a  apns-conf.xml.xz
 022050099f56e7cff47e96115b0b6c05bd749fb73f2f646be4e5ba99526331516130ee6bc77f3e6789559e802671e6e610bf0419e3d52d47bde3c0c490b4a6f2  aw88395_acf.bin
 ece812f76d3080c248bb7f2460d7237188a165a8007e2cf913e32d38e4b4959246599e230abd6fc19845a74ee3c69f7935010b2a102c7a4ba9a75bc6fc8e2308  ccci-audd.service
 425797f122e00b4cd97a9bc228d7bc5e0bfa28d95e37806b3a174a23811fcd9e950842fbe06a72ce8f69e9ba768b3db235bdfbf51fe7d12c5a306e5b3ec9f605  ccci-fsd.service
-fc05dba544fe875bc1ece65046f218605b4813cfc5ce57823950ee356496705143527e709b93e06fea7ef9e2682e0c64d30a30f405cf1bc400986a5f09e6359e  ccci_audd.c
+9aa82895dede00bdf80b42e51982da0d3194840c4982398ff5836c1feb4e5678499bddc705bb265526c87002174d16cf24dbc3ac7638e4e6dadf2f9eef599b83  ccci_audd.c
 5e3d50ecbe81584403a1e4a7b3acaae78e7b40c71cd5eff2a1999f56c4802fb6e58a4af1103d090d3e75a5f8a801e67014db57ce3f11c11720dbf5750e7c6577  ccci_fsd.c
 a0296edafef577e1f1ea30c0d0405d7be25e48301fe281be97ebceccc1cf99060029a34465f7c0e9bbb1e23a05fcfea6b1c470d0e7930edbec4724c9cf1377af  ccci_rpcd.c
-eea3bd47b680eb507771ba5c562a635b864fe9c3c774b029ee27d35b137ca0a9cd0e6dcb82da2f92411bce1712b6c1e63d22d1f801a5e02d79617d6ebdda720b  cpday11-apn-autoprov
+7afb7525c8d4af0d50a93c04a801aa58176bba00934aab2bf6276d01bcedbcd3de3c5f413ff254159c43a1690920e248468581799b2fd29e11540a537131dd13  cpday11-apn-autoprov
 e509b2f35c3a748c3b1314d453776243e2090042a39a29a0b626ab24b138f1cdb43b5b0fc28ff2a459c1c05f2329553c5c9da61629152048cc502c00b348ede8  cpday11-apn-autoprov.service
 7ebf6e936b30d31264a1f7756ceab7cd1573c41eab47b7066a304001ce40672257dd41645710ddbf4922dc1ac77914489ea0a4a637f68ffb4efe1ae22b7f3acb  cpday11-connsys-fw.tar.xz
 228109cd92d084dafe92d704a4174f561a6e90951809525c97c4ec34d8da9059f2eccf968faa2edf73bdeb3bfd399d90b5dc843f6dfc92898a9f75497cfb6814  cpday11-disable-repart.conf
@@ -391,11 +435,13 @@ e509b2f35c3a748c3b1314d453776243e2090042a39a29a0b626ab24b138f1cdb43b5b0fc28ff2a4
 7ee7585f77696f563d467cad53568b04aebf38ce0ac022c5cf6a3235944de59039f388eb10c1b3a1df77023387cc6789e66898feff011e2191e9cb900b18ac37  cpday11-duranium-boot.mount
 fd264718fb46feb7d1d4bf60a0f194bf2170dc82095924873e0d98ec41596a8247fae7040cbeeb6d633eab3be864f47b18300c71a700693840748ba121162cf7  cpday11-duranium-no-timeout.conf
 0c3030d71ed6418bb3c852908bb3083c7be7679e6f8521fee79d4f9a563862cacc15a6daadf982151979f503e000e2e1efe7e3a5c50878e00d05072b7d0ec180  cpday11-duranium-ota.pub.asc
+eea6f3d6a97efaa0ee30a255a60062e28769ab9b23bab77de4c56c9ad76635969e45b35c6acbf6fd4f4eb3a63d97cc4efd976705e0251ecaf892700822ce7ab5  cpday11-esim
 6995a779a3bac0b00076681d9f9657e63e65ae3eb979698ce399053e62673e85563278b34e2eb24d10ce3425863b35f1a153e3c37bfca8e8c2ca62954c1799ee  cpday11-firstboot-oobe.conf
 2879bb511ccc0eddb14630fe29641bdbb7530dfd4336629c05f4e9da1535d53ba196a3a390a3e10fc886f018a2d2b90d93e56d971b65ee504d6ec9670bfc0abd  cpday11-gps-fw.tar.xz
 c689402c64c12f1b3c45fcd9ce2851eb62e6e2623f79c59c51c4ee51f5dfd578368a023984065af123e7f94eb59fa2510702a0a85db208f0938752654e4c42ca  cpday11-mark-boot-successful.service
 8fd4c388b808625ce4d08dd96d8ff50e9d8c9f3b799dbb1ab9b4496302cfb27b915e3388de122d4eeed12a446c438775b4866a98d73c1a38889b46e499d447d6  cpday11-modem-launch
 ea643552792591f0fc4350d6e5e4480bab1c0a6d2bced8cd97fb5b21e8c79065e1de4243c24948044cee4caff7c4ed37e21b0492c5344084ef2fb5ce037f4fcd  cpday11-ota-source.conf
+9de2401421125dc3c9bc9e114d06a74d76c311fee9f67b9169f74b8b853d40db18c03baa881be217e2f7c25361c168531b189e3b3697c6dfbd6f27400294a13d  cpday11-powerdevil-no-ddcutil.conf
 2bb7302f1ee56f04bd19e773118b4ae67a9efbccb6eeadb8551fabd1e780b268cfa16aacb5a9111581f873d3d79069c3e0dcfa212b45ae184dbddc4f961e5abd  cpday11-super-attach
 9e43256b8198ff745a4cf84ce0a2921d63b8d623c312f845bf2f71a2e6642a179e75686675be9b495b0dd7e1fd084155b6e31cd4e76ed90877f75780373b503e  cpday11-super-loop.service
 c3c6c4acea2d84fc6f9aaeb80a3873594ce96339a48ea0f650df04ff61b10a4cc04bb5bad4f33ccc612664ae7d0500e5f5d83e8783e287a3d36a9375b71f8986  cpday11-systemd-firstboot.conf
@@ -407,6 +453,8 @@ e5deadeee0e1524861461cc5041932e5228dbc1152a8acf610de7c4980d85311e936dadc89188632
 7080fe53e07bbee276419f1ab36df200f9ebb51f322b52514c8406f736ebe816e67e8c28f39ca6f31e07d2d78d39acbbb50b209db200c2ae7df4f1b50a1ed327  cpday11-userdata-init
 2b4090bf839ad92f40b20a62ffbb0cdacca85711dbe8a46030c004f7728363360dadf9db43427e74e2d0e55582af0147c79c6305c97f62bdf30d918baf6c4295  cpday11-userdata-init.service
 fd267267abcf818d5a493d66725f4b5bf2c75a780ea3df848eb15cadf901d970e3c167948388047182ffbd229ed002082a4712bd83c81b6bd7f29babd77518c6  cpday11-venc-fw.tar.xz
+eff7d8240d42e0c0771b06214d7e349bdd8198e8085130546a2f7b355c1713e6309ead533c5e21c95936fc4617468b3b68cb88e346588f52f7cbf5778b109351  cpday11_lpa_gtk_at.pth
+758957aa74ec5880084f70ed6f1cd0d0aeda3e884cb6d7db999dd307d48316e31b0e01a4dfc665342fdeebab0099e46fcaf6eabd81d993bf29da3a2db0e7f0d6  cpday11_lpa_gtk_at.py
 f4121f96428338f7f4e8de762ff1bcdc24fef1b5c9682bd1e5fa7599d9cf99caa6d341c30996d357d9edffbd353c66a7138bc43e187283ae7c345e9f0a5620c2  deviceinfo
 a5627af1912c3479040d42fcf594bbde6102c3184942220fae563ecd2a6c34636ce9d94fc4a0a59ab270d7f81f1f68faa87a3b438e9b149e522504902a00073e  feedbackd-coolpad-cpday11.json
 0ae66fa9011a5cbdefbb6686386fc2bf8514930791f97c6ca76ff09bf866f3748e5ddc2a4ba9ec01ee57514b5b3931494e25dd846b9e33380d5feb5f870a732a  keepassxc.ini
@@ -418,9 +466,12 @@ a5627af1912c3479040d42fcf594bbde6102c3184942220fae563ecd2a6c34636ce9d94fc4a0a59a
 4f12161b72cc497d1d661583972edee788df313aadf826128956c87e5b68f91139ab9721501d619ea553f9b26c0fdab8b90826bb28cd57d530c859c50fe639a7  mark-boot-successful
 de4cbe8c746cf7e03da6bf0a4efbc48b431a16b697b8a89c5d777c6e3652c18cff2aa1440f792fb02043f4b527e564bd4482145a968c0ad7ab5fc2ba6753ed47  mimeapps.list
 1baa96b16d8bfe89e31f00f890f49fa1d5e414e53de0a447555d7d7a7a37d46a4f4ed01024c3a4fba4a9121ad1096813e1d2e5e99b70e459101702bcf42d7f56  modules-initfs
-ea7e4efa5798c8dbb2b328aa729f12286c9f3a2b6ae7aed6a3fa3898252364063f80632ed137e76275097dba08b6260e9dfb17f84e6173b46ea6312029904fb4  mtk-imsd.py
-1c1883084b9964ba190ee2958b503334b281370181d1deef956b3b014da80ec2bd305510ae8c5aea7ad017bc7271bf3168918e8208e9d7bd3026b79af085b36e  mtk-imsd.service
-677acac46885e837c0290c089c2459e652f94084efe8be3c0129271ed8188594df3e3d633e36fe3e4a2d004a79669ef10065c7635da0ead92d25010f89e795c4  mtk_volte_rtp.c
+f76feb1db938ce08b07bd46658dbd09ccc220593f04dfe5c7bde90630eeafe3fadf508f77b1d49e7960282b6ce82789fd4096223cdcc5a06dafbbc6a2d88fefe  mtk-euicc-atd
+dcfaa3817ea708ac28720c267bae4b9232901572b9297762c45e6ff6dba3680f5b5772845f909c3467040423186f126363b76b2b9e454440bf2c1e6314ef0deb  mtk-euicc-atd.service
+ca2ecd25f2adbc9971b77897a6cfb9ac7b9b7717575953f710c0b7172926d60882e346a9040f2b21d0788a8366976d948b077846029bed2057d8d20d3260f602  mtk-imsd-sim2.service
+1c3860f0f2e59459db9d236fac86822a3cc990dbeaafe048c45639136b1909fc6f513b8b4a88affaede3e7cf4888f92e82887eafcbf592f9590772dab889c852  mtk-imsd.py
+bc1a4438788ac2dd9fcca53d97fe146ead465306ac520d9f99150e6cb38216b7b9331dc053d881291aec4e6a65a4f37d5b3d0bd22873ea207b9be9ab1f359cda  mtk-imsd.service
+6999079e54d8a0caae0dd92aa62784fc12c861efd4ad9174a392601e55ad56422d42209cdbe1df09cda1f0c6a48eb096a5cfef044ed8b0be23058e7aae8a71a2  mtk_volte_rtp.c
 8ed0679b45b576bad55972cf5f073bb2a076cab3ce5ab253857effd40a8f73520126a10cc9cc5e28806e39058783e71ce264dee716bf0e35c13f9147e7eb3620  plasma-mobile-device-preset.conf
 4bbdca658c79e012bf1e745e174a0caa379833774c6947aa5b9ba9b67c84ccdaec3746fc96e2738735e9fdfd245512627be2a28d69be518f64dc68ffb1f7b78a  plasma-mobile-locale.conf
 d279bea311e327b0db92b7830851357422761b3526934bfb23162c9e0bb3539b3c928c7a0f165c6860c59a24b9afc21a1ec72b5099722400b88ea6345c9078af  plasmakeyboardrc

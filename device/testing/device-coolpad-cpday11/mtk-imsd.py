@@ -44,18 +44,57 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import smspdu  # noqa: E402
 
-BRIDGE = "/run/mtk-ims-bridge.sock"
-CTL = "/run/mtk-imsd.sock"
-STATE_DIR = "/var/lib/mtk-imsd"
-LOG_PREFIX = "mtk-imsd"
+SLOT = 1
+BRIDGE = "/run/mtk-ims-bridge-sim1.sock"
+BRIDGE_FALLBACK = "/run/mtk-ims-bridge.sock"
+CTL = "/run/mtk-imsd-sim1.sock"
+CTL_COMPAT = "/run/mtk-imsd.sock"
+STATE_DIR = "/var/lib/mtk-imsd/sim1"
+LOG_PREFIX = "mtk-imsd[sim1]"
 RT_TABLE = 1403
-IMS_IFNAME = "wwan1"
+IMS_IFNAME = "ims0"
 WWAN_PARENT_DEFAULT = "wwan0"
 WWAN0_IF_ID_SYSFS = "/sys/bus/platform/devices/d0cf000.modem/wwan0_if_id"
-PDN_STATE = "/run/mtk-imsd.pdn"
-XFRM_STATE = "/run/mtk-imsd.xfrm"
+PDN_STATE = "/run/mtk-imsd-sim1.pdn"
+XFRM_STATE = "/run/mtk-imsd-sim1.xfrm"
+CALL_FLAG = "/run/mtk-ims-call-active-1"
+PORT_PAIRS = [(5100, 5101), (5102, 5103)]
 RTP_BIN = "/usr/lib/device-coolpad-cpday11/mtk_volte_rtp"
 SMS_LOG_MAX = 1 << 20
+
+
+def configure_slot(slot: int) -> None:
+    global SLOT, BRIDGE, BRIDGE_FALLBACK, CTL, CTL_COMPAT, STATE_DIR
+    global LOG_PREFIX, RT_TABLE, IMS_IFNAME, PDN_STATE, XFRM_STATE
+    global CALL_FLAG, PORT_PAIRS
+
+    SLOT = 2 if slot == 2 else 1
+    if SLOT == 1:
+        BRIDGE = "/run/mtk-ims-bridge-sim1.sock"
+        BRIDGE_FALLBACK = "/run/mtk-ims-bridge.sock"
+        CTL = "/run/mtk-imsd-sim1.sock"
+        CTL_COMPAT = "/run/mtk-imsd.sock"
+        STATE_DIR = "/var/lib/mtk-imsd/sim1"
+        LOG_PREFIX = "mtk-imsd[sim1]"
+        RT_TABLE = 1403
+        IMS_IFNAME = "ims0"
+        PDN_STATE = "/run/mtk-imsd-sim1.pdn"
+        XFRM_STATE = "/run/mtk-imsd-sim1.xfrm"
+        CALL_FLAG = "/run/mtk-ims-call-active-1"
+        PORT_PAIRS = [(5100, 5101), (5102, 5103)]
+    else:
+        BRIDGE = "/run/mtk-ims-bridge-sim2.sock"
+        BRIDGE_FALLBACK = None
+        CTL = "/run/mtk-imsd-sim2.sock"
+        CTL_COMPAT = None
+        STATE_DIR = "/var/lib/mtk-imsd/sim2"
+        LOG_PREFIX = "mtk-imsd[sim2]"
+        RT_TABLE = 1404
+        IMS_IFNAME = "ims1"
+        PDN_STATE = "/run/mtk-imsd-sim2.pdn"
+        XFRM_STATE = "/run/mtk-imsd-sim2.xfrm"
+        CALL_FLAG = "/run/mtk-ims-call-active-2"
+        PORT_PAIRS = [(5104, 5105), (5106, 5107)]
 
 
 def log(*a):
@@ -136,17 +175,21 @@ class Modem:
 
     def __init__(self):
         self.sock = None
+        candidates = [p for p in (BRIDGE, BRIDGE_FALLBACK) if p]
         for attempt in range(60):
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                s.connect(BRIDGE)
-                self.sock = s
+            for path in candidates:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    s.connect(path)
+                    self.sock = s
+                    break
+                except OSError:
+                    s.close()
+            if self.sock is not None:
                 break
-            except OSError:
-                s.close()
-                if attempt == 0:
-                    log(f"waiting for {BRIDGE}...")
-                time.sleep(1)
+            if attempt == 0:
+                log(f"waiting for {BRIDGE}...")
+            time.sleep(1)
         if self.sock is None:
             raise RuntimeError(f"timed out waiting for {BRIDGE}")
         self.wlock = threading.Lock()
@@ -157,6 +200,7 @@ class Modem:
         self.call_handler = None
         self.mtres = queue.Queue()
         self.alive = True
+        self.on_disconnect = None
         threading.Thread(target=self._reader, daemon=True).start()
 
     def send_line(self, line):
@@ -169,6 +213,11 @@ class Modem:
         except Exception as e:
             log("bridge reader error:", repr(e))
         self.alive = False
+        if self.on_disconnect:
+            try:
+                self.on_disconnect()
+            except Exception:
+                pass
         log("ModemManager bridge closed; exiting for restart")
         os._exit(3)
 
@@ -262,20 +311,28 @@ class Modem:
 
     def aka(self, rand, autn):
         apdu = "0088008122" + "10" + rand.hex().upper() + "10" + autn.hex().upper()
-        resp = self._csim(apdu)
-        if resp[-4:].startswith("61"):
-            resp = self._csim("00C00000" + resp[-2:])
-        sw, data = resp[-4:], bytes.fromhex(resp[:-4])
-        if data[:1] == b"\xdb":
-            i, out = 1, []
-            for _ in range(3):
-                n = data[i]
-                out.append(data[i + 1:i + 1 + n])
-                i += 1 + n
-            return {"res": out[0], "ck": out[1], "ik": out[2]}
-        if data[:1] == b"\xdc":
-            return {"auts": data[2:2 + data[1]]}
-        raise RuntimeError(f"USIM AUTHENTICATE failed: SW {sw}")
+        last_sw = "0000"
+        for attempt in range(2):
+            resp = self._csim(apdu)
+            if resp[-4:].startswith("61"):
+                resp = self._csim("00C00000" + resp[-2:])
+            sw, data = resp[-4:].upper(), bytes.fromhex(resp[:-4])
+            if data[:1] == b"\xdb":
+                i, out = 1, []
+                for _ in range(3):
+                    n = data[i]
+                    out.append(data[i + 1:i + 1 + n])
+                    i += 1 + n
+                return {"res": out[0], "ck": out[1], "ik": out[2]}
+            if data[:1] == b"\xdc":
+                return {"auts": data[2:2 + data[1]]}
+            last_sw = sw
+            if attempt == 0 and sw in ("6F00", "6985", "6A88"):
+                log(f"USIM AUTHENTICATE transient SW {sw}; retrying once")
+                time.sleep(0.5)
+                continue
+            break
+        raise RuntimeError(f"USIM AUTHENTICATE failed: SW {last_sw}")
 
     def _csim(self, apdu):
         r = self.at(f'AT+CSIM={len(apdu)},"{apdu}"')
@@ -311,12 +368,24 @@ class Pdn:
         self.addr = None
         self.family = socket.AF_INET6
         self.pcscf = []
-        self.eif = queue.Queue()
+        self.eif = queue.Queue(maxsize=32)
         self.eif_id = None
+        self._waiting_eif = False
+        self.reused_pdn = False
+        self.ims_cids = []
         self.on_lost = None
         modem.urc_handlers.append(self._on_urc)
 
     def _on_urc(self, line):
+        if self.addr and (
+            re.search(r"\+CGEV:\s*(?:NW|ME)\s+DETACH\b", line)
+            or re.search(r"\+MTKREG:\s*0\b", line)
+        ):
+            log(f"modem LTE detached ({line.strip()}); invalidating IMS bearer")
+            self.invalidate()
+            if self.on_lost:
+                self.on_lost()
+            return
         m = re.search(
             r'\+EIF:\s*(\d+),\s*"?(ifup|ifdown)"?(?:,\s*(\d+))?(?:,\s*"([^"]*)")?',
             line,
@@ -326,7 +395,11 @@ class Pdn:
         eid, ev = int(m.group(1)), m.group(2)
         atype = m.group(3)
         ip_str = m.group(4) or ""
-        self.eif.put((eid, ev, atype, ip_str))
+        if self._waiting_eif:
+            try:
+                self.eif.put_nowait((eid, ev, atype, ip_str))
+            except queue.Full:
+                pass
         if ev == "ifdown" and self.eif_id is not None and eid == self.eif_id:
             log(f"IMS bearer {self.ifname} (EIF {eid}) went down")
             self.invalidate()
@@ -342,13 +415,14 @@ class Pdn:
             pass
 
     def contrdp(self):
-        """Return (pcscf_list, local_addrs) for the active 'ims' PDN."""
+        """Return (pcscf_list, local_addrs, ims_cids) for the active 'ims' PDN."""
         pcscf_v6, pcscf_v4 = [], []
         local_v6, local_v4 = [], []
+        ims_cids = []
         try:
             out = self.m.at("AT+CGCONTRDP")
         except Exception:
-            return [], []
+            return [], [], []
         for chunk in out.split("+CGCONTRDP:"):
             f = [x.strip().strip('"') for x in chunk.split(",")]
             if len(f) < 4:
@@ -356,6 +430,10 @@ class Pdn:
             apn = f[2].lower()
             if apn != "ims" and not apn.startswith("ims."):
                 continue
+            if f[0].isdigit():
+                cid = int(f[0])
+                if cid not in ims_cids:
+                    ims_cids.append(cid)
             # f[3] is local_addr[.subnet_mask]
             raw_loc = f[3].split(".")[0:16] if f[3].count(".") >= 15 else f[3].split(".")[0:4]
             loc = dec_ip(".".join(raw_loc)) if raw_loc else None
@@ -369,8 +447,22 @@ class Pdn:
                         (pcscf_v6 if is_ipv6(ip) else pcscf_v4).append(ip)
         # Prefer IPv6 if available, else IPv4
         if pcscf_v6:
-            return pcscf_v6, local_v6
-        return pcscf_v4, local_v4
+            return pcscf_v6, local_v6, ims_cids
+        return pcscf_v4, local_v4, ims_cids
+
+    def _deactivate_cids(self, cids):
+        for cid in cids:
+            try:
+                log(f"deactivating stale IMS PDN cid {cid}")
+                self.m.at(f"AT+EAPNACT=0,{cid}", timeout=30)
+            except Exception as e:
+                log(f"AT+EAPNACT=0,{cid} failed: {e}")
+        sh("ip", "-6", "rule", "del", "priority", str(RT_TABLE), check=False)
+        sh("ip", "rule", "del", "priority", str(RT_TABLE), check=False)
+        sh("ip", "link", "del", self.ifname, check=False)
+        self.ims_cids = []
+        self.reused_pdn = False
+        self.invalidate()
 
     @staticmethod
     def _wwan_parent():
@@ -383,22 +475,42 @@ class Pdn:
             pass
         return WWAN_PARENT_DEFAULT
 
-    def _ensure_wwan1(self, net_if):
-        """Create/rebind wwan1 on mainline mtk_ccci_dpmaif for net_if."""
-        # Avoid colliding with wwan0 if wwan0 is idle on the same net_if
-        try:
-            cur_wwan0 = int(open(WWAN0_IF_ID_SYSFS).read().strip())
-            if cur_wwan0 == net_if:
-                st = sh("ip", "link", "show", "dev", "wwan0", check=False)
-                if "state UP" not in st:
-                    park = 20 if net_if != 20 else 19
-                    with open(WWAN0_IF_ID_SYSFS, "w") as f:
-                        f.write(str(park))
-                    log(f"parked idle wwan0 on net_if {park} to free net_if {net_if} for {self.ifname}")
-        except (OSError, ValueError):
-            pass
+    def _ensure_ims_if(self, net_if):
+        """Ensure ims0/ims1 exists on mainline mtk_ccci_dpmaif for net_if without
+        destroying an already-configured interface (preserving IPv6 SLAAC)."""
+        existing = sh("ip", "-d", "link", "show", "dev", self.ifname, check=False)
+        if existing and re.search(rf"\blinkid\s+{net_if}\b", existing):
+            if "UP" not in existing.splitlines()[0]:
+                sh("ip", "link", "set", self.ifname, "mtu", "1400")
+                sh("ip", "link", "set", self.ifname, "up")
+            return
 
-        # Recreate wwan1 cleanly for this net_if
+        # Avoid colliding with idle data links (wwan0/wwan1) on the same net_if
+        for data_if, fallback_sysfs in (("wwan0", WWAN0_IF_ID_SYSFS), ("wwan1", None)):
+            sysfs = f"/sys/class/net/{data_if}/mtk_if_id"
+            if not os.path.exists(sysfs):
+                sysfs = fallback_sysfs
+            if not sysfs or not os.path.exists(sysfs):
+                continue
+            try:
+                cur_id = int(open(sysfs).read().strip())
+                if cur_id == net_if:
+                    st = sh("ip", "link", "show", "dev", data_if, check=False)
+                    if "state UP" not in st:
+                        for park in (20, 19, 18, 17):
+                            if park == net_if:
+                                continue
+                            try:
+                                with open(sysfs, "w") as f:
+                                    f.write(str(park))
+                                log(f"parked idle {data_if} on net_if {park} to free net_if {net_if} for {self.ifname}")
+                                break
+                            except OSError:
+                                continue
+            except (OSError, ValueError):
+                pass
+
+        # Recreate dedicated IMS link cleanly for this net_if
         parent = self._wwan_parent()
         sh("ip", "link", "del", self.ifname, check=False)
         sh(
@@ -409,10 +521,20 @@ class Pdn:
         sh("ip", "link", "set", self.ifname, "up")
 
     def up(self):
-        pcscf, locals_ = self.contrdp()
+        pcscf, locals_, ims_cids = self.contrdp()
         eif_ip = None
+        reused_pdn = False
+        if pcscf:
+            self.eif_id = self._load_saved_eif()
+            if self.eif_id is None and ims_cids:
+                # Active IMS PDN with unknown EIF id: reset cleanly instead of failing forever
+                self._deactivate_cids(ims_cids)
+                pcscf, locals_, ims_cids = [], [], []
+            else:
+                reused_pdn = True
+
         if not pcscf:
-            # Avoid hammering AT+EAPNACT while modem RF is disabled (CFUN=0/4).
+            # Avoid hammering AT+EAPNACT while modem RF is disabled (CFUN=0/4) or detached.
             try:
                 cfun = self.m.at("AT+CFUN?", timeout=10)
             except Exception:
@@ -420,46 +542,65 @@ class Pdn:
             cm = re.search(r"\+CFUN:\s*(\d+)", cfun)
             if cm and cm.group(1) != "1":
                 raise RuntimeError(f"modem RF disabled (CFUN={cm.group(1)})")
-            log("bringing up IMS PDN")
-            self.m.at("AT+EIMSCFG=1,1,0,0,1,1")
-            self.m.at("AT+EIMS=1")
             try:
-                self.m.at("AT+CIREG=2")
+                cgatt = self.m.at("AT+CGATT?", timeout=10)
+            except Exception:
+                cgatt = ""
+            gm = re.search(r"\+CGATT:\s*(\d+)", cgatt)
+            if gm and gm.group(1) != "1":
+                raise RuntimeError(f"waiting for packet attach (CGATT={gm.group(1)})")
+            log("bringing up IMS PDN")
+            # Suppress MOLY's internal +EIMSPDN timer (~150s detach when host owns IMS PDN).
+            try:
+                self.m.at('AT+EIMSPDN="onoff",0', timeout=10)
             except Exception:
                 pass
+            # MOLY requires volte_en=1 for IMS PDN activation; disable ViLTE/VoWiFi
+            # (1,0,0,0,1,1) and disarm on registration failure so CS fallback never
+            # asserts in MOLY VDM. Override via MTK_IMSD_EIMSCFG if needed.
+            eimscfg = os.environ.get("MTK_IMSD_EIMSCFG", "1,0,0,0,1,1")
+            self.m.at(f"AT+EIMSCFG={eimscfg}")
+            self.m.at("AT+EIMS=1")
+            for opt_cmd in ("AT+CIREG=2", 'AT+EDRETRY=1,"ims"'):
+                try:
+                    self.m.at(opt_cmd, timeout=10)
+                except Exception:
+                    pass
             while not self.eif.empty():
                 self.eif.get_nowait()
-            self.m.at('AT+EAPNACT=1,"ims","ims",0', timeout=90)
-            eif = None
-            ack_type = 3
-            end = time.time() + 20
-            while time.time() < end:
-                try:
-                    i, ev, typ, ip_str = self.eif.get(timeout=1)
-                except queue.Empty:
-                    continue
-                if ev == "ifup":
-                    eif = i
-                    if typ in ("1", "2", "3"):
-                        ack_type = int(typ)
-                    if ip_str:
-                        eif_ip = ip_str
-                    break
+            self._waiting_eif = True
+            try:
+                self.m.at('AT+EAPNACT=1,"ims","ims",0', timeout=90)
+                eif = None
+                ack_type = 3
+                end = time.time() + 20
+                while time.time() < end:
+                    try:
+                        i, ev, typ, ip_str = self.eif.get(timeout=1)
+                    except queue.Empty:
+                        continue
+                    if ev == "ifup":
+                        eif = i
+                        if typ in ("1", "2", "3"):
+                            ack_type = int(typ)
+                        if ip_str:
+                            eif_ip = ip_str
+                        break
+            finally:
+                self._waiting_eif = False
             if eif is None:
                 raise RuntimeError("no +EIF indication for IMS PDN")
             self.m.at(f'AT+EIF={eif},"ifst","up",{ack_type}')
             self.eif_id = eif
             with open(PDN_STATE, "w") as f:
                 f.write(str(eif))
-            pcscf, locals_ = self.contrdp()
-        else:
-            self.eif_id = self._load_saved_eif()
+            pcscf, locals_, ims_cids = self.contrdp()
 
         if self.eif_id is None:
             raise RuntimeError("IMS PDN active but EIF id unknown; restart ModemManager")
 
         net_if = self.eif_id % 100
-        self._ensure_wwan1(net_if)
+        self._ensure_ims_if(net_if)
         self.pcscf = pcscf
         if not self.pcscf:
             raise RuntimeError("IMS PDN up but +CGCONTRDP returned no P-CSCF")
@@ -484,6 +625,9 @@ class Pdn:
                     sh("ip", "-6", "addr", "replace", f"{cand}/64", "dev", self.ifname)
                     addr = cand
             if not addr:
+                if reused_pdn and ims_cids:
+                    # Stale IMS PDN lost its IPv6 RA; deactivate so next retry gets a fresh RA
+                    self._deactivate_cids(ims_cids)
                 raise RuntimeError(f"no IPv6 address on {self.ifname}")
             self.addr = addr
             sh("ip", "-6", "route", "replace", "default", "dev", self.ifname, "table", str(RT_TABLE))
@@ -501,6 +645,8 @@ class Pdn:
             sh("ip", "rule", "del", "priority", str(RT_TABLE), check=False)
             sh("ip", "rule", "add", "from", self.addr, "table", str(RT_TABLE), "priority", str(RT_TABLE))
 
+        self.reused_pdn = reused_pdn
+        self.ims_cids = list(ims_cids)
         log(f"IMS PDN ready on {self.ifname} (net_if={net_if}) addr={self.addr} P-CSCF={self.pcscf}")
 
     def global_addrs(self):
@@ -683,13 +829,30 @@ def supported_codecs():
     return out
 
 
-def build_sdp(local_ip, rtp_port, codecs=None, dtmf_pt=101):
+def build_sdp(local_ip, rtp_port, codecs=None, dtmf_pt=101,
+              sess_id=None, sess_ver=None, direction="sendrecv", precond=False):
     ip_ver = "IP6" if is_ipv6(local_ip) else "IP4"
-    codecs = codecs or supported_codecs()
-    pts = [str(c[1]) for c in codecs] + [str(dtmf_pt)]
+    raw_codecs = codecs or supported_codecs()
+    dedup = []
+    used_pts = set()
+    used_specs = set()
+    for c in raw_codecs:
+        spec = (c[0], c[3])
+        if c[1] not in used_pts and spec not in used_specs:
+            dedup.append(c)
+            used_pts.add(c[1])
+            used_specs.add(spec)
+    if dtmf_pt in used_pts:
+        for cand in (101, 105, 106, 107, 120):
+            if cand not in used_pts:
+                dtmf_pt = cand
+                break
+    sid = int(time.time()) if sess_id is None else sess_id
+    sver = sid if sess_ver is None else sess_ver
+    pts = [str(c[1]) for c in dedup] + [str(dtmf_pt)]
     lines = [
         "v=0",
-        f"o=mtk-imsd {int(time.time())} {int(time.time())} IN {ip_ver} {local_ip}",
+        f"o=mtk-imsd {sid} {sver} IN {ip_ver} {local_ip}",
         "s=VoLTE",
         f"c=IN {ip_ver} {local_ip}",
         "b=AS:49",
@@ -697,7 +860,7 @@ def build_sdp(local_ip, rtp_port, codecs=None, dtmf_pt=101):
         f"m=audio {rtp_port} RTP/AVP {' '.join(pts)}",
         "b=AS:49",
     ]
-    for name, pt, rate, oa in codecs:
+    for name, pt, rate, oa in dedup:
         if name == "amr-wb":
             lines.append(f"a=rtpmap:{pt} AMR-WB/{rate}")
             lines.append(f"a=fmtp:{pt} mode-change-capability=2;max-red=0;octet-align={oa}")
@@ -710,33 +873,59 @@ def build_sdp(local_ip, rtp_port, codecs=None, dtmf_pt=101):
             lines.append(f"a=rtpmap:{pt} PCMA/8000")
     lines.append(f"a=rtpmap:{dtmf_pt} telephone-event/8000")
     lines.append(f"a=fmtp:{dtmf_pt} 0-15")
+    if precond:
+        lines += [
+            "a=curr:qos local sendrecv",
+            "a=curr:qos remote sendrecv",
+            "a=des:qos mandatory local sendrecv",
+            "a=des:qos optional remote sendrecv",
+        ]
     lines.append("a=ptime:20")
     lines.append("a=maxptime:240")
-    lines.append("a=sendrecv")
+    lines.append(f"a={direction}")
     return ("\r\n".join(lines) + "\r\n").encode()
 
 
-def parse_remote_sdp(body):
-    """Extract remote IP, audio port, and best mutually supported codec."""
+def parse_remote_sdp(body, allow_zero_port=False):
+    """Extract remote IP, audio port, direction, preconditions, and best codec."""
     text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
-    rip, rport = None, None
+    sess_ip, audio_ip = None, None
+    rport = None
     in_audio = False
+    seen_media = False
     offered_pts = []
     rtpmap = {}
     fmtp = {}
+    sess_dir = "sendrecv"
+    audio_dir = None
+    precond = False
     for ln in text.splitlines():
         ln = ln.strip()
         if ln.startswith("c=IN "):
             parts = ln.split()
-            if len(parts) >= 3 and (not in_audio or rip is None):
-                rip = parts[2].split("/")[0]
+            if len(parts) >= 3:
+                ip_val = parts[2].split("/")[0]
+                if in_audio:
+                    audio_ip = ip_val
+                elif not seen_media:
+                    sess_ip = ip_val
         elif ln.startswith("m=audio "):
             in_audio = True
+            seen_media = True
             parts = ln.split()
             rport = int(parts[1])
             offered_pts = [int(p) for p in parts[3:] if p.isdigit()]
         elif ln.startswith("m="):
             in_audio = False
+            seen_media = True
+        elif ln in ("a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"):
+            dval = ln[2:]
+            if in_audio:
+                audio_dir = dval
+            elif not seen_media:
+                sess_dir = dval
+        elif in_audio and (ln.startswith("a=curr:qos") or ln.startswith("a=des:qos")):
+            precond = True
         elif in_audio and ln.startswith("a=rtpmap:"):
             m = re.match(r"a=rtpmap:(\d+)\s+([^/\s]+)/(\d+)", ln)
             if m:
@@ -746,12 +935,14 @@ def parse_remote_sdp(body):
             if m:
                 fmtp[int(m.group(1))] = m.group(2).lower()
 
-    if not rip or not rport:
+    rip = audio_ip or sess_ip
+    if not rip or rport is None or (rport <= 0 and not allow_zero_port):
         return None
 
     dtmf_pt = 101
-    for pt, (name, _) in rtpmap.items():
-        if name == "telephone-event":
+    for pt in offered_pts:
+        nm, _ = rtpmap.get(pt, ("", 0))
+        if nm == "telephone-event":
             dtmf_pt = pt
             break
 
@@ -781,10 +972,14 @@ def parse_remote_sdp(body):
         chosen = match_pt("pcmu") or match_pt("pcma")
     if not chosen:
         return None
-    return {"ip": rip, "port": rport, "codec": chosen, "dtmf_pt": dtmf_pt}
-
-
-CALL_FLAG = "/run/mtk-ims-call-active"
+    return {
+        "ip": rip,
+        "port": rport,
+        "codec": chosen,
+        "dtmf_pt": dtmf_pt,
+        "direction": audio_dir or sess_dir,
+        "precond": precond,
+    }
 
 
 def extract_phone_number(uri):
@@ -813,11 +1008,18 @@ class CallSession:
         self.route_set = []
         self.cseq = 1
         self.local_rtp_port = random.randrange(20000, 40000, 2)
+        self.sdp_sess_id = int(time.time())
+        self.sdp_ver = self.sdp_sess_id
         self.invite_req = None
         self.invite_send = None
         self.invite_branch = None
+        self.invite_from = None
+        self.invite_to = None
+        self.rseq = 0
+        self.ack_ev = threading.Event()
         self.remote_sdp = None
         self.rtp_proc = None
+        self.rtp_spec = None
 
 
 class Ims:
@@ -835,7 +1037,7 @@ class Ims:
         self.smsc = self.m.smsc()
         self.callid = "%016x@advanx1" % random.getrandbits(64)
         self.cseq = 0
-        self.ports = [(5100, 5101), (5102, 5103)]
+        self.ports = list(PORT_PAIRS)
         self.pi = 0
         self.registered = False
         self.expires = 600000
@@ -846,6 +1048,10 @@ class Ims:
         self.sock_c = self.sock_s = None
         self.socks = []
         self.extra_socks = []
+        self._rx_wake_r, self._rx_wake_w = os.pipe()
+        os.set_blocking(self._rx_wake_r, False)
+        os.set_blocking(self._rx_wake_w, False)
+        self._rx_synced = threading.Event()
         self.wake = threading.Event()
         self.concat = {}
         self.work = queue.Queue()
@@ -859,8 +1065,7 @@ class Ims:
         self.call_lock = threading.Lock()
         self.pcscf = None
         self.pc_s = 5060
-        self.ue_c = 5100
-        self.ue_s = 5101
+        self.ue_c, self.ue_s = self.ports[0]
         os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
 
     # -------- transport
@@ -877,6 +1082,16 @@ class Ims:
         t.bind((self.pdn.addr, ps))
         t.listen(4)
         return [c, sv, t]
+
+    def _wake_rx(self, wait=False):
+        if wait:
+            self._rx_synced.clear()
+        try:
+            os.write(self._rx_wake_w, b"w")
+        except OSError:
+            pass
+        if wait:
+            self._rx_synced.wait(0.5)
 
     def _close(self, socks):
         for x in socks or []:
@@ -966,11 +1181,19 @@ class Ims:
         while True:
             socks = [x for x in (self.socks or []) + (self.extra_socks or []) if x.fileno() >= 0]
             try:
-                rd, _, _ = select.select(socks, [], [], 1.0)
+                rd, _, _ = select.select([self._rx_wake_r] + socks, [], [], 1.0)
             except (OSError, ValueError):
-                time.sleep(0.2)
+                time.sleep(0.05)
                 continue
             for x in rd:
+                if x == self._rx_wake_r:
+                    try:
+                        while os.read(self._rx_wake_r, 64):
+                            pass
+                    except OSError:
+                        pass
+                    self._rx_synced.set()
+                    continue
                 try:
                     if x.type == socket.SOCK_STREAM:
                         conn, addr = x.accept()
@@ -1002,6 +1225,7 @@ class Ims:
     def register(self):
         self.pdn.up()
         last = None
+        all_no_reply = True
         for pcscf in self.pdn.pcscf:
             if not self.pdn.addr:
                 raise RuntimeError("IMS bearer lost during registration")
@@ -1010,13 +1234,19 @@ class Ims:
                 return
             except Exception as e:
                 last = e
+                if "initial REGISTER: None" not in str(e):
+                    all_no_reply = False
                 log(f"P-CSCF {pcscf}: {e!r}")
+        if all_no_reply and self.pdn.ims_cids:
+            log("all P-CSCFs timed out on current IMS PDN; deactivating stale IMS PDN for clean retry")
+            self.pdn._deactivate_cids(list(self.pdn.ims_cids))
         raise last or RuntimeError("no P-CSCF")
 
     def _register_via(self, pcscf):
         ue_c, ue_s = self.ports[self.pi]
         new = self._new_sockets(ue_c, ue_s)
         self.extra_socks = new
+        self._wake_rx()
         sock_c = new[0]
         self.peers[sock_c] = {(pcscf, 5060)}
         handle = None
@@ -1088,7 +1318,9 @@ class Ims:
             if handle:
                 self.ipsec.remove(handle)
             self.extra_socks = []
+            self._wake_rx(wait=True)
             self._close(new)
+            self.pi ^= 1
             raise
 
         old = self.socks
@@ -1097,6 +1329,7 @@ class Ims:
         self.socks = new
         self.extra_socks = []
         self.pi ^= 1
+        self._wake_rx(wait=True)
         self._close(old)
         self.ipsec.flush_old(keep=1)
         self.last_reg = (pcscf, new[0], ue_c, ue_s, pc_s, sec_client, auth, ss)
@@ -1143,6 +1376,53 @@ class Ims:
             log(f"deregister: {r['start'] if r else 'no answer'}")
         except Exception as e:
             log("deregister failed:", repr(e))
+
+    def ping_pcscf(self):
+        """Send a protected SIP OPTIONS keepalive to the P-CSCF.
+
+        Keeps the LTE RRC/MME session and P-CSCF IPsec state alive across long
+        idle periods and detects silent bearer/MME detachment early.
+        """
+        if not self.registered or not self.pdn.addr or not self.pcscf or not self.sock_c:
+            return False
+        ha = fmt_host(self.pdn.addr)
+        from_uri = self._from_uri()
+        req_uri = f"sip:{self.domain}"
+        for attempt in range(2):
+            if not self.registered or not self.pdn.addr:
+                return False
+            lines = [
+                f"OPTIONS {req_uri} SIP/2.0",
+                f"Via: SIP/2.0/UDP {ha}:{self.ue_c};branch={branch()};rport",
+                "Max-Forwards: 70",
+            ]
+            lines += [f"Route: {r}" for r in self.service_route]
+            lines += [
+                f"From: <{from_uri}>;tag={tag()}",
+                f"To: <{req_uri}>",
+                f"Call-ID: {'%016x' % random.getrandbits(64)}@advanx1",
+                "CSeq: 1 OPTIONS",
+                f"P-Preferred-Identity: <{from_uri}>",
+                "Accept: application/sdp",
+                "Content-Length: 0", "", "",
+            ]
+            raw = "\r\n".join(lines).encode()
+            try:
+                r = self.send_request(raw, (self.pcscf, self.pc_s), timeout=8)
+            except OSError as e:
+                log(f"keepalive OPTIONS send error: {e!r}")
+                r = None
+            if r is not None:
+                if r["code"] in (401, 407):
+                    log(f"keepalive OPTIONS got {r['start']}; re-registering")
+                    return False
+                log(f"keepalive OPTIONS -> {r['start']}")
+                return True
+            if attempt == 0:
+                if self.wake.wait(2):
+                    return self.registered
+        log("keepalive OPTIONS timed out (2/2); forcing IMS re-registration")
+        return False
 
     def _pani_header(self):
         cid = self.m.cell_id_3gpp()
@@ -1192,9 +1472,54 @@ class Ims:
         return "\r\n".join(lines)
 
     # -------- VoLTE RTP engine management
-    def _start_rtp(self, call, remote_sdp):
-        if call.rtp_proc and call.rtp_proc.poll() is None:
+    def _stop_rtp(self, call):
+        if not call:
             return
+        proc = call.rtp_proc
+        call.rtp_proc = None
+        call.rtp_spec = None
+        if proc:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(b"QUIT\n")
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _set_rtp_mute(self, call, muted):
+        if call and call.rtp_proc and call.rtp_proc.poll() is None and call.rtp_proc.stdin:
+            try:
+                call.rtp_proc.stdin.write(b"MUTE 1\n" if muted else b"MUTE 0\n")
+                call.rtp_proc.stdin.flush()
+            except OSError:
+                pass
+
+    def _start_rtp(self, call, remote_sdp):
+        if not remote_sdp:
+            return
+        held = (
+            remote_sdp.get("port", 0) <= 0
+            or remote_sdp.get("ip") in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0")
+            or remote_sdp.get("direction") in ("sendonly", "inactive")
+        )
+        if remote_sdp.get("port", 0) <= 0 or remote_sdp.get("ip") in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0"):
+            self._set_rtp_mute(call, True)
+            return
+        spec = (remote_sdp["ip"], remote_sdp["port"], remote_sdp["codec"], remote_sdp["dtmf_pt"])
+        if call.rtp_proc and call.rtp_proc.poll() is None:
+            if call.rtp_spec == spec:
+                self._set_rtp_mute(call, held)
+                return
+            log(f"RTP peer/codec changed -> restarting RTP ({remote_sdp['codec'][0]} {remote_sdp['ip']}:{remote_sdp['port']})")
+            self._stop_rtp(call)
         cname, pt, _rate, oa = remote_sdp["codec"]
         u = desktop_user()
         uid = u.pw_uid if u else 1000
@@ -1213,6 +1538,9 @@ class Ims:
         ]
         log(f"starting RTP {cname} pt={pt} oa={oa} {self.pdn.addr}:{call.local_rtp_port} <-> {remote_sdp['ip']}:{remote_sdp['port']}")
         call.rtp_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        call.rtp_spec = spec
+        if held:
+            self._set_rtp_mute(call, True)
 
     def _set_call_flag(self, active):
         try:
@@ -1238,21 +1566,9 @@ class Ims:
             call = self.call
             self.call = None
         self._set_call_flag(False)
-        if call and call.rtp_proc:
-            try:
-                if call.rtp_proc.stdin:
-                    call.rtp_proc.stdin.write(b"QUIT\n")
-                    call.rtp_proc.stdin.flush()
-            except OSError:
-                pass
-            try:
-                call.rtp_proc.terminate()
-                call.rtp_proc.wait(timeout=2)
-            except Exception:
-                try:
-                    call.rtp_proc.kill()
-                except Exception:
-                    pass
+        if call:
+            call.ack_ev.set()
+            self._stop_rtp(call)
         if call and notify:
             self._notify_call_state(call, "terminated")
 
@@ -1324,7 +1640,8 @@ class Ims:
 
         ha = fmt_host(self.pdn.addr)
         from_uri = self._from_uri()
-        sdp = build_sdp(self.pdn.addr, call.local_rtp_port)
+        sdp = build_sdp(self.pdn.addr, call.local_rtp_port,
+                        sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver)
         call.invite_branch = branch()
         lines = [
             f"INVITE {target} SIP/2.0",
@@ -1397,28 +1714,101 @@ class Ims:
         threading.Thread(target=run_mo, daemon=True).start()
         return {"call_id": call.call_id, "state": call.state}
 
+    def _contact_header(self):
+        ha = fmt_host(self.pdn.addr)
+        return (
+            f'Contact: <sip:{self.imsi}@{ha}:{self.ue_s}>;+sip.instance="<{self.instance}>";'
+            f'+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";audio'
+        )
+
+    @staticmethod
+    def _session_timer_headers(req):
+        se = h(req, "session-expires") if req else None
+        if not se:
+            return []
+        m = re.match(r"\s*(\d+)", se)
+        secs = int(m.group(1)) if m else 1800
+        rm = re.search(r"refresher=(uac|uas)", se.lower())
+        refresher = rm.group(1) if rm else "uac"
+        return [
+            "Supported: timer",
+            "Require: timer",
+            f"Session-Expires: {secs};refresher={refresher}",
+        ]
+
+    @staticmethod
+    def _sdp_answer_direction(remote_dir):
+        return {
+            "sendonly": "recvonly",
+            "recvonly": "sendonly",
+            "inactive": "inactive",
+        }.get(remote_dir, "sendrecv")
+
+    @staticmethod
+    def _offer_codecs_for_call(call):
+        codecs = []
+        dtmf_pt = 101
+        if call and call.remote_sdp:
+            codecs.append(call.remote_sdp["codec"])
+            dtmf_pt = call.remote_sdp["dtmf_pt"]
+        codecs.extend(supported_codecs())
+        return codecs, dtmf_pt
+
+    def _send_200_reliable(self, call, req, send, extra, sdp):
+        call.ack_ev.clear()
+        self.reply(req, send, 200, "OK", extra=extra, body=sdp, to_tag=call.local_tag)
+        via0 = (h(req, "via") or "").upper()
+        if "SIP/2.0/TCP" in via0:
+            return
+
+        def retransmit():
+            for delay in (0.5, 1.0, 2.0, 4.0):
+                if call.ack_ev.wait(delay):
+                    return
+                with self.call_lock:
+                    if self.call is not call or call.state != "active":
+                        return
+                try:
+                    self.reply(req, send, 200, "OK", extra=extra, body=sdp, to_tag=call.local_tag)
+                except Exception:
+                    return
+
+        threading.Thread(target=retransmit, daemon=True).start()
+
     def answer_call(self):
         with self.call_lock:
             call = self.call
         if not call or call.direction != "mt" or call.state != "ringing":
             raise RuntimeError("no incoming ringing call")
-        if not call.remote_sdp:
-            raise RuntimeError("incoming INVITE had no compatible audio codec")
-        ha = fmt_host(self.pdn.addr)
-        sdp = build_sdp(
-            self.pdn.addr, call.local_rtp_port,
-            codecs=[call.remote_sdp["codec"]],
-            dtmf_pt=call.remote_sdp["dtmf_pt"],
-        )
+        if call.remote_sdp:
+            ans_dir = self._sdp_answer_direction(call.remote_sdp.get("direction", "sendrecv"))
+            sdp = build_sdp(
+                self.pdn.addr, call.local_rtp_port,
+                codecs=[call.remote_sdp["codec"]],
+                dtmf_pt=call.remote_sdp["dtmf_pt"],
+                sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver,
+                direction=ans_dir,
+                precond=call.remote_sdp.get("precond", False),
+            )
+        else:
+            codecs, dtmf_pt = self._offer_codecs_for_call(call)
+            sdp = build_sdp(
+                self.pdn.addr, call.local_rtp_port,
+                codecs=codecs, dtmf_pt=dtmf_pt,
+                sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver,
+            )
         extra = [
-            f'Contact: <sip:{self.imsi}@{ha}:{self.ue_s}>;+sip.instance="<{self.instance}>";'
-            f'+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";audio',
-            "Content-Type: application/sdp",
-        ]
-        self.reply(call.invite_req, call.invite_send, 200, "OK", extra=extra,
-                   body=sdp, to_tag=call.local_tag)
+            self._contact_header(),
+            "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS",
+        ] + self._session_timer_headers(call.invite_req)
+        pani = self._pani_header()
+        if pani:
+            extra.append(pani)
+        extra.append("Content-Type: application/sdp")
         call.state = "active"
-        self._start_rtp(call, call.remote_sdp)
+        self._send_200_reliable(call, call.invite_req, call.invite_send, extra, sdp)
+        if call.remote_sdp:
+            self._start_rtp(call, call.remote_sdp)
         self._notify_call_state(call, "active")
         log("MT VoLTE call answered")
         return {"call_id": call.call_id, "state": "active"}
@@ -1449,8 +1839,12 @@ class Ims:
                 self.sock_c.sendto("\r\n".join(lines).encode(), (self.pcscf, self.pc_s))
             else:
                 call.cseq += 1
-                from_h = f"<{self._from_uri()}>;tag={call.local_tag}"
-                to_h = f"<{call.remote_uri}>" + (f";tag={call.remote_tag}" if call.remote_tag else "")
+                if call.direction == "mt" and call.invite_from and call.invite_to:
+                    from_h = call.invite_to if "tag=" in call.invite_to else f"{call.invite_to};tag={call.local_tag}"
+                    to_h = call.invite_from
+                else:
+                    from_h = f"<{self._from_uri()}>;tag={call.local_tag}"
+                    to_h = f"<{call.remote_uri}>" + (f";tag={call.remote_tag}" if call.remote_tag else "")
                 lines = [
                     f"BYE {call.remote_contact} SIP/2.0",
                     f"Via: SIP/2.0/UDP {ha}:{self.ue_c};branch={branch()};rport",
@@ -1481,14 +1875,75 @@ class Ims:
 
     # -------- incoming requests
     def reply(self, req, send, code, reason, extra=(), body=b"", to_tag=None):
+        names = {
+            "via": "Via",
+            "record-route": "Record-Route",
+            "from": "From",
+            "to": "To",
+            "call-id": "Call-ID",
+            "cseq": "CSeq",
+        }
+        keys = ("via", "from", "to", "call-id", "cseq")
+        if req.get("method") == "INVITE" and code in (180, 183, 200):
+            keys = ("via", "record-route", "from", "to", "call-id", "cseq")
         lines = [f"SIP/2.0 {code} {reason}"]
-        for k in ("via", "from", "to", "call-id", "cseq"):
+        for k in keys:
             for v in hall(req, k):
-                if k == "to" and "tag=" not in v:
+                if k == "to" and code > 100 and "tag=" not in v:
                     v += f";tag={to_tag or tag()}"
-                lines.append(f"{k.title() if k != 'call-id' else 'Call-ID'}: {v}")
+                lines.append(f"{names[k]}: {v}")
         lines += list(extra) + [f"Content-Length: {len(body)}", "", ""]
-        send("\r\n".join(lines).encode() + body)
+        raw = "\r\n".join(lines).encode() + body
+        try:
+            send(raw)
+        except OSError:
+            if self.sock_s and self.pcscf:
+                self.sock_s.sendto(raw, (self.pcscf, self.pc_s))
+
+    def _handle_reinvite(self, call, req, send):
+        self.reply(req, send, 100, "Trying")
+        ch = h(req, "contact")
+        if ch and "<" in ch:
+            call.remote_contact = re.search(r"<([^>]+)>", ch).group(1)
+        if req["body"]:
+            rsdp = parse_remote_sdp(req["body"], allow_zero_port=True)
+            if not rsdp:
+                log("in-dialog re-INVITE rejected: 488 Not Acceptable Here")
+                self.reply(req, send, 488, "Not Acceptable Here", to_tag=call.local_tag)
+                return
+            call.remote_sdp = rsdp
+            call.sdp_ver += 1
+            ans_dir = self._sdp_answer_direction(rsdp["direction"])
+            sdp = build_sdp(
+                self.pdn.addr, call.local_rtp_port,
+                codecs=[rsdp["codec"]],
+                dtmf_pt=rsdp["dtmf_pt"],
+                sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver,
+                direction=ans_dir,
+                precond=rsdp["precond"],
+            )
+            if call.state == "active":
+                self._start_rtp(call, rsdp)
+            kind = f"with SDP {rsdp['codec'][0]} {rsdp['ip']}:{rsdp['port']} ({rsdp['direction']})"
+        else:
+            call.sdp_ver += 1
+            codecs, dtmf_pt = self._offer_codecs_for_call(call)
+            sdp = build_sdp(
+                self.pdn.addr, call.local_rtp_port,
+                codecs=codecs, dtmf_pt=dtmf_pt,
+                sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver,
+            )
+            kind = "delayed offer (no SDP)"
+        extra = [
+            self._contact_header(),
+            "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS",
+        ] + self._session_timer_headers(req)
+        pani = self._pani_header()
+        if pani:
+            extra.append(pani)
+        extra.append("Content-Type: application/sdp")
+        log(f"in-dialog re-INVITE {kind} -> 200 OK")
+        self._send_200_reliable(call, req, send, extra, sdp)
 
     def on_request(self, req, send):
         meth = req["method"]
@@ -1513,14 +1968,20 @@ class Ims:
         elif meth == "INVITE":
             if dup:
                 return
-            self.reply(req, send, 100, "Trying")
             cid = h(req, "call-id")
             with self.call_lock:
-                if self.call is not None and self.call.call_id != cid:
+                existing = self.call
+            if existing is not None:
+                if existing.call_id != cid:
+                    self.reply(req, send, 100, "Trying")
                     self.reply(req, send, 486, "Busy Here")
                     return
+                self._handle_reinvite(existing, req, send)
+                return
+            self.reply(req, send, 100, "Trying")
             rsdp = parse_remote_sdp(req["body"]) if req["body"] else None
-            if not rsdp:
+            if req["body"] and not rsdp:
+                log("incoming INVITE rejected: 488 Not Acceptable Here")
                 self.reply(req, send, 488, "Not Acceptable Here")
                 return
             pai = h(req, "p-asserted-identity") or h(req, "from") or "unknown"
@@ -1529,8 +1990,10 @@ class Ims:
             call = CallSession(cid, caller, "mt")
             call.invite_req = req
             call.invite_send = send
+            call.invite_from = h(req, "from")
+            call.invite_to = h(req, "to")
             call.remote_sdp = rsdp
-            from_h = h(req, "from") or ""
+            from_h = call.invite_from or ""
             tm = re.search(r"tag=([^;\s]+)", from_h)
             if tm:
                 call.remote_tag = tm.group(1)
@@ -1543,32 +2006,119 @@ class Ims:
             with self.call_lock:
                 self.call = call
             self._set_call_flag(True)
-            ha = fmt_host(self.pdn.addr)
-            self.reply(
-                req, send, 180, "Ringing",
-                extra=[f'Contact: <sip:{self.imsi}@{ha}:{self.ue_s}>;+sip.instance="<{self.instance}>";audio'],
-                to_tag=call.local_tag,
-            )
+            req_require = (h(req, "require") or "").lower()
+            pani = self._pani_header()
+            base_extra = [
+                self._contact_header(),
+                "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS",
+            ]
+            if pani:
+                base_extra.append(pani)
+            if rsdp and ("precondition" in req_require or ("100rel" in req_require and rsdp.get("precond"))):
+                call.rseq += 1
+                ans_dir = self._sdp_answer_direction(rsdp["direction"])
+                sdp_183 = build_sdp(
+                    self.pdn.addr, call.local_rtp_port,
+                    codecs=[rsdp["codec"]], dtmf_pt=rsdp["dtmf_pt"],
+                    sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver,
+                    direction=ans_dir, precond=rsdp["precond"],
+                )
+                req_tags = ["100rel"] + (["precondition"] if "precondition" in req_require else [])
+                extra_183 = base_extra + [
+                    f"Require: {', '.join(req_tags)}",
+                    f"RSeq: {call.rseq}",
+                    "Content-Type: application/sdp",
+                ]
+                self.reply(req, send, 183, "Session Progress", extra=extra_183,
+                           body=sdp_183, to_tag=call.local_tag)
+            extra_180 = list(base_extra)
+            if "100rel" in req_require:
+                call.rseq += 1
+                extra_180 += ["Require: 100rel", f"RSeq: {call.rseq}"]
+            self.reply(req, send, 180, "Ringing", extra=extra_180, to_tag=call.local_tag)
             log(f"incoming VoLTE call from {mask_num(caller)}")
             self._notify_call_state(call, "ringing-in")
             notify_desktop("Incoming VoLTE Call", f"From {call.display_number}")
         elif meth == "ACK":
-            pass
-        elif meth == "BYE":
-            self.reply(req, send, 200, "OK")
             cid = h(req, "call-id")
-            if self.call and self.call.call_id == cid:
+            with self.call_lock:
+                call = self.call if (self.call and self.call.call_id == cid) else None
+            if call:
+                call.ack_ev.set()
+                if req["body"]:
+                    rsdp = parse_remote_sdp(req["body"], allow_zero_port=True)
+                    if rsdp:
+                        log(f"ACK SDP: {rsdp['codec'][0]} pt={rsdp['codec'][1]} oa={rsdp['codec'][3]} {rsdp['ip']}:{rsdp['port']} ({rsdp['direction']})")
+                        call.remote_sdp = rsdp
+                        if call.state == "active":
+                            self._start_rtp(call, rsdp)
+        elif meth == "BYE":
+            cid = h(req, "call-id")
+            with self.call_lock:
+                call = self.call if (self.call and self.call.call_id == cid) else None
+            self.reply(req, send, 200, "OK", to_tag=call.local_tag if call else None)
+            if call:
                 log("remote party hung up (BYE)")
                 self._teardown_call()
         elif meth == "CANCEL":
-            self.reply(req, send, 200, "OK")
             cid = h(req, "call-id")
-            if self.call and self.call.call_id == cid:
-                if self.call.invite_req:
-                    self.reply(self.call.invite_req, self.call.invite_send, 487,
-                               "Request Terminated", to_tag=self.call.local_tag)
+            with self.call_lock:
+                call = self.call if (self.call and self.call.call_id == cid) else None
+            self.reply(req, send, 200, "OK", to_tag=call.local_tag if call else None)
+            if call:
+                if call.invite_req:
+                    self.reply(call.invite_req, call.invite_send, 487,
+                               "Request Terminated", to_tag=call.local_tag)
                 self._teardown_call()
-        elif meth in ("OPTIONS", "NOTIFY", "PRACK", "UPDATE"):
+        elif meth == "UPDATE":
+            cid = h(req, "call-id")
+            with self.call_lock:
+                call = self.call if (self.call and self.call.call_id == cid) else None
+            if call:
+                extra = [self._contact_header()] + self._session_timer_headers(req)
+                if req["body"]:
+                    rsdp = parse_remote_sdp(req["body"], allow_zero_port=True)
+                    if not rsdp:
+                        self.reply(req, send, 488, "Not Acceptable Here", to_tag=call.local_tag)
+                        return
+                    call.remote_sdp = rsdp
+                    call.sdp_ver += 1
+                    ans_dir = self._sdp_answer_direction(rsdp["direction"])
+                    sdp = build_sdp(
+                        self.pdn.addr, call.local_rtp_port,
+                        codecs=[rsdp["codec"]], dtmf_pt=rsdp["dtmf_pt"],
+                        sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver,
+                        direction=ans_dir, precond=rsdp["precond"],
+                    )
+                    if call.state == "active":
+                        self._start_rtp(call, rsdp)
+                    self.reply(req, send, 200, "OK", extra=extra + ["Content-Type: application/sdp"],
+                               body=sdp, to_tag=call.local_tag)
+                else:
+                    self.reply(req, send, 200, "OK", extra=extra, to_tag=call.local_tag)
+            else:
+                self.reply(req, send, 200, "OK")
+        elif meth == "PRACK":
+            cid = h(req, "call-id")
+            with self.call_lock:
+                call = self.call if (self.call and self.call.call_id == cid) else None
+            if call and req["body"]:
+                rsdp = parse_remote_sdp(req["body"], allow_zero_port=True)
+                if rsdp:
+                    call.remote_sdp = rsdp
+                    call.sdp_ver += 1
+                    ans_dir = self._sdp_answer_direction(rsdp["direction"])
+                    sdp = build_sdp(
+                        self.pdn.addr, call.local_rtp_port,
+                        codecs=[rsdp["codec"]], dtmf_pt=rsdp["dtmf_pt"],
+                        sess_id=call.sdp_sess_id, sess_ver=call.sdp_ver,
+                        direction=ans_dir, precond=rsdp["precond"],
+                    )
+                    self.reply(req, send, 200, "OK", extra=[self._contact_header(), "Content-Type: application/sdp"],
+                               body=sdp, to_tag=call.local_tag)
+                    return
+            self.reply(req, send, 200, "OK", to_tag=call.local_tag if call else None)
+        elif meth in ("OPTIONS", "NOTIFY"):
             self.reply(req, send, 200, "OK")
         else:
             self.reply(req, send, 405, "Method Not Allowed")
@@ -1651,6 +2201,9 @@ class Ims:
         ]
         if in_reply_to:
             lines.append(f"In-Reply-To: {in_reply_to}")
+        pani = self._pani_header()
+        if pani:
+            lines.append(pani)
         lines += [f"Content-Length: {len(body)}", "", ""]
         raw = "\r\n".join(lines).encode() + body
         if not wait:
@@ -1658,9 +2211,32 @@ class Ims:
             return None
         return self.send_request(raw, (self.pcscf, self.pc_s), timeout=15)
 
+    def _normalize_cn_shortcode_tpdu(self, tpdu):
+        """Rewrite international +86 TP-DA (0x91) to national (0x81) for CN domestic
+        short codes (10086, 10010, 95588, 106...) which CN SMSCs reject with RP cause 127."""
+        if not self.imsi.startswith("460") or len(tpdu) < 5 or (tpdu[0] & 0x03) != 0x01:
+            return tpdu
+        ndig, toa = tpdu[2], tpdu[3]
+        nbytes = (ndig + 1) // 2
+        if toa != 0x91 or len(tpdu) < 4 + nbytes:
+            return tpdu
+        digits = smspdu.bcd_digits(tpdu[4:4 + nbytes])[:ndig]
+        if not digits.startswith("86") or len(digits) < 5:
+            return tpdu
+        local = digits[2:]
+        if not local.isdigit():
+            return tpdu
+        if len(local) == 11 and local[0] == "1" and "3" <= local[1] <= "9":
+            return tpdu
+        if local[0] == "0":
+            return tpdu
+        log(f"normalizing CN short code TP-DA +{digits} -> {local}")
+        return tpdu[:2] + smspdu.encode_tp_address(local) + tpdu[4 + nbytes:]
+
     def send_tpdu(self, tpdu):
         if not self.registered:
             return False, "not registered"
+        tpdu = self._normalize_cn_shortcode_tpdu(tpdu)
         if not self.smsc:
             self.smsc = self.m.smsc()
         if not self.smsc:
@@ -1728,6 +2304,13 @@ class Ims:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(CTL)
         os.chmod(CTL, 0o600)
+        if CTL_COMPAT:
+            try:
+                if os.path.lexists(CTL_COMPAT):
+                    os.unlink(CTL_COMPAT)
+                os.symlink(CTL, CTL_COMPAT)
+            except OSError:
+                pass
         srv.listen(4)
         while True:
             c, _ = srv.accept()
@@ -1756,6 +2339,7 @@ class Ims:
                             }
                     out = {
                         "ok": True,
+                        "slot": SLOT,
                         "registered": self.registered,
                         "pdn": self.pdn.ifname,
                         "addr": self.pdn.addr,
@@ -1789,33 +2373,63 @@ class Ims:
         self._set_call_flag(False)
         self.m.mo_handler = self.on_mo
         self.m.call_handler = self.on_bridge_call
+        self.m.on_disconnect = self.ipsec.flush_all
         self.pdn.on_lost = self.on_bearer_lost
 
         def on_net_urc(line):
             if not self.registered and (
                 re.search(r'\+EIF:\s*\d+,\s*"?ifup"?', line)
-                or re.search(r"\+(?:CGEV:\s*ME PDN ACT|CIREGU:)", line)
+                or re.search(r"\+(?:CGEV:\s*ME PDN ACT|CIREGU:|MTKREG:\s*1\b)", line)
             ):
                 self.wake.set()
 
         self.m.urc_handlers.append(on_net_urc)
         self.m.send_line("REG 0")
         rereg = int(os.environ.get("MTK_IMSD_REREG", "0"))
+        keepalive = int(os.environ.get("MTK_IMSD_KEEPALIVE", "180"))
         backoff = 10
         while True:
             try:
                 self.register()
+                # Clear wake events raised by +EIF/+CGEV URCs during register()
+                self.wake.clear()
                 if not self.smsc:
                     self.smsc = self.m.smsc()
                 backoff = 10
-                deadline = time.time() + (rereg or max(60, self.expires // 2))
-                while time.time() < deadline:
-                    if self.wake.wait(min(60, max(1, deadline - time.time()))):
+                now = time.monotonic()
+                reg_iv = rereg or min(600, max(60, self.expires // 2))
+                deadline = now + reg_iv
+                next_ka = (now + keepalive) if keepalive > 0 else float("inf")
+                while True:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    wait_s = min(60.0, deadline - now, max(1.0, next_ka - now))
+                    if self.wake.wait(max(0.5, wait_s)):
                         break
                     if self.pdn.addr and self.pdn.addr not in self.pdn.global_addrs():
                         log("IMS address changed; re-registering")
                         self.pdn.addr = None
                         break
+                    now = time.monotonic()
+                    if keepalive > 0 and now >= next_ka:
+                        next_ka = now + keepalive
+                        with self.call_lock:
+                            in_call = self.call is not None
+                        if not in_call and self.registered and not self.ping_pcscf():
+                            self.registered = False
+                            try:
+                                self.m.send_line("REG 0")
+                            except OSError:
+                                pass
+                            break
+                # Avoid rotating IPsec SAs mid-call on routine timer refresh.
+                while self.registered:
+                    with self.call_lock:
+                        in_call = self.call is not None
+                    if not in_call:
+                        break
+                    self.wake.wait(5)
                 self.wake.clear()
                 log("re-registering")
             except Exception as e:
@@ -1824,6 +2438,13 @@ class Ims:
                     self.m.send_line("REG 0")
                 except OSError:
                     pass
+                # Disarm MOLY VDM VoLTE hijacking while unregistered so CS calls stay safe
+                if not self.pdn.addr:
+                    for disarm in ("AT+EIMSCFG=0,0,0,0,0,0", "AT+EIMS=0"):
+                        try:
+                            self.m.at(disarm, timeout=5)
+                        except Exception:
+                            pass
                 log("registration failed:", repr(e), f"; retry in {backoff}s")
                 # Discard wake events raised during the failed attempt
                 # (e.g. +EIF/+CGEV/+CIREGU URCs, bearer-lost). Without
@@ -1885,21 +2506,31 @@ def client(req):
 
 
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    if cmd == "send" and len(sys.argv) >= 4:
-        client({"cmd": "send", "to": sys.argv[2], "text": " ".join(sys.argv[3:])})
-    elif cmd == "dial" and len(sys.argv) >= 3:
-        client({"cmd": "dial", "to": sys.argv[2]})
+    argv = list(sys.argv[1:])
+    slot = int(os.environ.get("MTK_IMSD_SLOT", "1"))
+    if len(argv) >= 2 and argv[0] in ("--slot", "-s"):
+        slot = int(argv[1])
+        argv = argv[2:]
+    elif argv and argv[0].startswith("--slot="):
+        slot = int(argv[0].split("=", 1)[1])
+        argv = argv[1:]
+    configure_slot(slot)
+
+    cmd = argv[0] if argv else "run"
+    if cmd == "send" and len(argv) >= 3:
+        client({"cmd": "send", "to": argv[1], "text": " ".join(argv[2:])})
+    elif cmd == "dial" and len(argv) >= 2:
+        client({"cmd": "dial", "to": argv[1]})
     elif cmd == "answer":
         client({"cmd": "answer"})
     elif cmd == "hangup":
         client({"cmd": "hangup"})
-    elif cmd == "dtmf" and len(sys.argv) >= 3:
-        client({"cmd": "dtmf", "digit": sys.argv[2]})
+    elif cmd == "dtmf" and len(argv) >= 2:
+        client({"cmd": "dtmf", "digit": argv[1]})
     elif cmd == "status":
         client({"cmd": "status"})
     elif cmd == "run":
         Ims().run()
     else:
-        print("Usage: mtk-imsd {run|status|dial <num>|answer|hangup|dtmf <d>|send <num> <text>}", file=sys.stderr)
+        print("Usage: mtk-imsd [--slot 1|2] {run|status|dial <num>|answer|hangup|dtmf <d>|send <num> <text>}", file=sys.stderr)
         sys.exit(2)

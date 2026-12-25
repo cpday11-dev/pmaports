@@ -2,8 +2,8 @@
 maintainer="Achill Gilgenast <achill@achill.org>"
 pkgname=modemmanager
 pkgver=1.25.95_git20261117
-pkgrel=4
-_commit=2f129c5871a36179bf4776d0a00c0308ec3a9b7a
+pkgrel=8
+_commit=116b970266fc92301b7598c733bf85215603ed45
 pkgdesc="ModemManager library (with built-in MediaTek MT6789 CCCI plugin)"
 url="https://github.com/cpday11-dev/ModemManager"
 arch="all"
@@ -95,7 +95,7 @@ libmm() {
 }
 
 sha512sums="
-3854ed31feb72796cdae5166137215c873a3f4f90462f3778aed62aa1a830a9afbd08fa7b1c603db23f967472473c2795d58e07f2e71a43a064e81718bddb4bd  ModemManager-2f129c5871a36179bf4776d0a00c0308ec3a9b7a.tar.gz
+888961b3c944bca08ed850909f3067ade11e8f536386d054c6fe5b13e496ce9e621684c3eeeeba088f6e482828ae7f4211fb121a303ac2f292008a2be13c6441  ModemManager-116b970266fc92301b7598c733bf85215603ed45.tar.gz
 6fab86c27502b29be0c6610d835a3249a4a81993eb986cff2c3ea9393fadd3f693ba4bb0532ae0e50a83d359559511859dd05f7ea2f0cb52839f535a7e49f8a0  modemmanager.rules
 6e234cebcdec6d1afbca164ee5c13c96f7132ef31231d5c043cc5750ebe99e362a384d0463874b3c1c30799b433e0d3286add03af13c97fa406b4b5d2b78880c  modemmanager.initd
 "

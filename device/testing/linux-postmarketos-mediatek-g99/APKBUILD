@@ -2,7 +2,7 @@
 maintainer="cpday11-dev <dev@cpday11-dev.github.io>"
 pkgname=linux-postmarketos-mediatek-g99
 pkgver=7.4
-pkgrel=13
+pkgrel=14
 pkgdesc="Mainline Linux 7.4 kernel for MediaTek MT6789/MT8781 (Helio G99) devices"
 arch="aarch64"
 _carch="arm64"
@@ -30,7 +30,7 @@ makedepends="
 	zstd
 "
 
-_commit="7fc1658b4a47d5a7031ec0f1af083a3a378a4ff1"
+_commit="36bb5b2ce7e55ffe9773115b79f22de98add87aa"
 _config="config-$_flavor.$arch"
 
 source="
@@ -96,6 +96,6 @@ open(sys.argv[2], "wb").write(hdr + ent + dtb)
 }
 
 sha512sums="
-2800cfc6e6f61438e13a3f058664764301819effbe75614c229b821354063e23867e60c349876fbf7b826539b5349ed865a0f924227aa8f864d5a6aa04fceb81  linux-7fc1658b4a47d5a7031ec0f1af083a3a378a4ff1.tar.gz
+36862bb5f950aad4af997b4da6be13fd01070f0f8196ff3b49d1136803b6a2d86a49e3c3800e6de9da992b117ce2ca16e7f64e3a98d3c388ae73eee79fd33b49  linux-36bb5b2ce7e55ffe9773115b79f22de98add87aa.tar.gz
 c9dc3d303ddce768ec0810bcf1fb00cd471126f80a4b972f93b4ea920d343ce9e4e606a437492560abf3503aba2aa59945e7bb114bb0e3eb92ab2a17437f8347  config-postmarketos-mediatek-g99.aarch64
 "

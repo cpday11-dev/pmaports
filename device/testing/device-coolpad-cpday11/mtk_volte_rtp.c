@@ -28,6 +28,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
@@ -433,12 +434,23 @@ static pid_t spawn_pw_cat(bool playback, int rate, int uid, int *pipe_fd)
 		if (uid > 0 && geteuid() == 0) {
 			char xdg[64];
 			char pulse[80];
+			char cookie[256];
 			struct passwd *pw = getpwuid((uid_t)uid);
 			gid_t gid = pw ? pw->pw_gid : (gid_t)uid;
 			snprintf(xdg, sizeof(xdg), "/run/user/%d", uid);
 			snprintf(pulse, sizeof(pulse), "/run/user/%d/pulse", uid);
 			setenv("XDG_RUNTIME_DIR", xdg, 1);
 			setenv("PULSE_RUNTIME_PATH", pulse, 1);
+			if (pw && pw->pw_dir && *pw->pw_dir) {
+				setenv("HOME", pw->pw_dir, 1);
+				snprintf(cookie, sizeof(cookie), "%s/.config/pulse/cookie", pw->pw_dir);
+				setenv("PULSE_COOKIE", cookie, 1);
+			}
+			if (pw && pw->pw_name && *pw->pw_name) {
+				setenv("USER", pw->pw_name, 1);
+				setenv("LOGNAME", pw->pw_name, 1);
+				(void)initgroups(pw->pw_name, gid);
+			}
 			if (setgid(gid) != 0)
 				_exit(126);
 			if (setuid((uid_t)uid) != 0)

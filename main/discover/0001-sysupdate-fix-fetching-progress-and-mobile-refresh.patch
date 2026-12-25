@@ -1,0 +1,173 @@
+From 6e5d53459c452ba736b4abed30a7d3db4fefc673 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Sat, 26 Dec 2026 02:44:24 +0800
+Subject: [PATCH 1/2] SystemdSysupdateBackend: emit
+ fetchingUpdatesProgressChanged and expose mobile Refresh
+
+---
+ discover/qml/DiscoverWindow.qml               |  4 --
+ discover/qml/UpdatesPage.qml                  |  6 +-
+ .../SystemdSysupdateBackend.cpp               | 60 ++++++++++++++++---
+ 3 files changed, 56 insertions(+), 14 deletions(-)
+
+diff --git a/discover/qml/DiscoverWindow.qml b/discover/qml/DiscoverWindow.qml
+index ee97689..b329e57 100644
+--- a/discover/qml/DiscoverWindow.qml
++++ b/discover/qml/DiscoverWindow.qml
+@@ -137,10 +137,6 @@ Kirigami.ApplicationWindow {
+         icon.name: "view-refresh"
+         onTriggered: action.trigger()
+         enabled: action.enabled
+-        // Don't need to show this action on mobile since you can pull down
+-        // on the view to refresh, which is the common and expected behavior
+-        // on that platform - but is not possible on desktop
+-        visible: !Kirigami.Settings.isMobile
+         tooltip: action.toolTip
+         shortcut: refreshKey.nativeText
+     }
+diff --git a/discover/qml/UpdatesPage.qml b/discover/qml/UpdatesPage.qml
+index 6c27400..c213d9c 100644
+--- a/discover/qml/UpdatesPage.qml
++++ b/discover/qml/UpdatesPage.qml
+@@ -323,8 +323,10 @@ DiscoverPage {
+ 
+     supportsRefreshing: true
+     onRefreshingChanged: {
+-        Discover.ResourcesModel.updateAction.triggered()
+-        refreshing = false
++        if (refreshing) {
++            Discover.ResourcesModel.updateAction.trigger()
++            refreshing = false
++        }
+     }
+ 
+     readonly property Item report: Item {
+diff --git a/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateBackend.cpp b/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateBackend.cpp
+index 77325f7..c24a276 100644
+--- a/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateBackend.cpp
++++ b/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateBackend.cpp
+@@ -15,8 +15,10 @@
+ #include <QCoro/QCoroNetworkReply>
+ #include <QList>
+ #include <QNetworkReply>
++#include <QScopeGuard>
+ #include <QtPreprocessorSupport>
+ #include <appstream/AppStreamIntegration.h>
++#include <memory>
+ #include <resources/AbstractResource.h>
+ #include <resources/AbstractResourcesBackend.h>
+ 
+@@ -124,13 +126,25 @@ QCoro::Task<> SystemdSysupdateBackend::checkForUpdatesAsync()
+     }
+ 
+     beginFetch();
++    QPointer<SystemdSysupdateBackend> self(this);
++    auto finishFetch = qScopeGuard([self] {
++        if (self) {
++            self->endFetch();
++        }
++    });
+ 
+-    for (const auto &resource : m_resources) {
+-        Q_EMIT resourceRemoved(resource);
++    for (const auto &resource : std::as_const(m_resources)) {
++        if (resource) {
++            Q_EMIT resourceRemoved(resource);
++            resource->deleteLater();
++        }
+     }
+     m_resources.clear();
+ 
+     const auto targetsReply = co_await m_manager->ListTargets();
++    if (!self) {
++        co_return;
++    }
+     if (targetsReply.isError()) {
+         qCWarning(SYSTEMDSYSUPDATE_LOG) << "Failed to list targets:" << targetsReply.error().message();
+         co_return;
+@@ -142,9 +156,12 @@ QCoro::Task<> SystemdSysupdateBackend::checkForUpdatesAsync()
+     for (const auto &[targetClass, name, objectPath] : targets) {
+         qCDebug(SYSTEMDSYSUPDATE_LOG) << "Target:" << name << targetClass << objectPath.path();
+ 
+-        auto target = new org::freedesktop::sysupdate1::Target(SYSUPDATE1_SERVICE, objectPath.path(), OUR_BUS(), this);
++        auto target = std::make_unique<org::freedesktop::sysupdate1::Target>(SYSUPDATE1_SERVICE, objectPath.path(), OUR_BUS(), nullptr);
+         target->setInteractiveAuthorizationAllowed(true); // in case Update() needs authentication
+         const auto appStream = co_await target->GetAppStream();
++        if (!self) {
++            co_return;
++        }
+         if (appStream.isError()) {
+             Q_EMIT passiveMessage(xi18nc("@info:status", "Failed to get appstream data for “%1”.<nl/><nl/>Error message: %2", name, appStream.error().message()));
+             continue;
+@@ -159,6 +176,14 @@ QCoro::Task<> SystemdSysupdateBackend::checkForUpdatesAsync()
+         AppStream::Metadata metadata;
+         for (const auto &url : appStreamUrls) {
+             const auto reply = co_await m_nam->get(QNetworkRequest(QUrl(url)));
++            auto replyCleanup = qScopeGuard([reply] {
++                if (reply) {
++                    reply->deleteLater();
++                }
++            });
++            if (!self) {
++                co_return;
++            }
+             if (reply->error() != QNetworkReply::NoError) {
+                 qCWarning(SYSTEMDSYSUPDATE_LOG) << "Failed to fetch appstream:" << reply->errorString();
+                 Q_EMIT passiveMessage(xi18nc("@info:status",
+@@ -195,8 +220,25 @@ QCoro::Task<> SystemdSysupdateBackend::checkForUpdatesAsync()
+         auto component = metadata.component();
+         qCDebug(SYSTEMDSYSUPDATE_LOG) << "Component:" << component.name() << component.summary() << component.description();
+ 
+-        QString installedVersion = co_await target->GetVersion();
+-        QString availableVersion = co_await target->CheckNew();
++        const auto installedVersionReply = co_await target->GetVersion();
++        if (!self) {
++            co_return;
++        }
++        if (installedVersionReply.isError()) {
++            qCWarning(SYSTEMDSYSUPDATE_LOG) << "Failed to get installed version for target:" << name << installedVersionReply.error().message();
++            continue;
++        }
++        const auto availableVersionReply = co_await target->CheckNew();
++        if (!self) {
++            co_return;
++        }
++        if (availableVersionReply.isError()) {
++            qCWarning(SYSTEMDSYSUPDATE_LOG) << "Failed to check for updates for target:" << name << availableVersionReply.error().message();
++            continue;
++        }
++
++        const QString installedVersion = installedVersionReply.value();
++        const QString availableVersion = availableVersionReply.value();
+         qCDebug(SYSTEMDSYSUPDATE_LOG) << "Installed version:" << installedVersion << "Available version:" << availableVersion;
+ 
+         if (installedVersion.isEmpty()) {
+@@ -209,10 +251,8 @@ QCoro::Task<> SystemdSysupdateBackend::checkForUpdatesAsync()
+             continue;
+         }
+ 
+-        m_resources << new SystemdSysupdateResource(this, component, {installedVersion, availableVersion}, target);
++        m_resources << new SystemdSysupdateResource(this, component, {installedVersion, availableVersion}, target.release());
+     }
+-
+-    endFetch();
+ }
+ 
+ QString SystemdSysupdateBackend::displayName() const
+@@ -229,9 +269,13 @@ void SystemdSysupdateBackend::beginFetch()
+ }
+ void SystemdSysupdateBackend::endFetch()
+ {
++    if (m_fetchOperationCount <= 0) {
++        return;
++    }
+     m_fetchOperationCount--;
+     if (m_fetchOperationCount == 0) {
+         Q_EMIT contentsChanged();
++        Q_EMIT fetchingUpdatesProgressChanged();
+     }
+ }
+ 
+-- 
+2.98.0
+

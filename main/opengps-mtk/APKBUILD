@@ -1,7 +1,7 @@
 # Maintainer: cpday11-dev <dev@cpday11-dev.github.io>
 pkgname=opengps-mtk
 pkgver=0_git20261110
-pkgrel=1
+pkgrel=2
 _commit="c759ebdd30a5a3da8e57f39a450f2145cd8eb45c"
 pkgdesc="Open-source GPS engine for MediaTek CONNSYS GPS cores (replaces mnld)"
 url="https://github.com/pminervini/opengps-mtk"
@@ -58,5 +58,5 @@ package() {
 
 sha512sums="
 3d71cf9697e87159ee8218c14d23769ea0deab7aa6b7f693daa2b89ccd87f79bdc04459e79d8584824463dc6ec9e336ee09ea4ce7c6bcbf46f2dd3835719f2be  opengps-mtk-c759ebdd30a5a3da8e57f39a450f2145cd8eb45c.tar.gz
-faeec12653fbc7fde9aa29338710816573db3cd30f20c1592f31d8cf52dbfd984873737487b5914c1188b088e294dd1527a9392b576e5a81fa63e827474bf51f  0001-mt6789-support-and-geoclue-nmea-socket.patch
+03b8b1c4723680b844081389c12ab2a1cb47c209493ffb1cb2551efd9cb31b9ffa4ab57cae472aa731713388fef126e0b083329d0763bd9595b51662eeac55c0  0001-mt6789-support-and-geoclue-nmea-socket.patch
 "

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+cpday11-esim: CLI helper for managing removable eUICC (SGP.22 eSIM) cards on
+Coolpad CPDAY11 (MT6789) via upstream lpac and mtk-euicc-atd.
+
+Examples:
+  cpday11-esim slots
+  cpday11-esim chip info
+  cpday11-esim profile list
+  cpday11-esim --slot 2 profile download -a 'LPA:1$smdp.example$CODE'
+  cpday11-esim --slot 2 profile enable <ICCID>
+  cpday11-esim notification list
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+RUN_DIR = "/run/mtk-euicc"
+
+
+def slot_device(slot: int) -> str:
+    return os.path.join(RUN_DIR, f"sim{slot}")
+
+
+def probe_slot(lpac: str, slot: int) -> dict | None:
+    dev = slot_device(slot)
+    if not os.path.exists(dev):
+        return None
+    env = os.environ.copy()
+    env["LPAC_APDU"] = "at"
+    env["LPAC_APDU_AT_DEVICE"] = dev
+    try:
+        out = subprocess.check_output(
+            [lpac, "chip", "info"],
+            env=env,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        obj = json.loads(out.decode("utf-8", errors="replace"))
+        if obj.get("type") == "lpa" and obj.get("payload", {}).get("code") == 0:
+            return obj["payload"].get("data") or {}
+    except Exception:
+        return None
+    return None
+
+
+def main() -> int:
+    lpac = shutil.which("lpac")
+    if not lpac:
+        print("cpday11-esim: 'lpac' binary not found in PATH", file=sys.stderr)
+        return 1
+
+    argv = list(sys.argv[1:])
+    slot: int | None = None
+    if len(argv) >= 2 and argv[0] in ("--slot", "-s"):
+        slot = int(argv[1])
+        argv = argv[2:]
+    elif argv and argv[0].startswith("--slot="):
+        slot = int(argv[0].split("=", 1)[1])
+        argv = argv[1:]
+
+    if not argv or argv[0] in ("-h", "--help"):
+        print(
+            "Usage: cpday11-esim [--slot 1|2] <slots | chip ... | profile ... | notification ...>",
+            file=sys.stderr,
+        )
+        return 0 if argv else 2
+
+    if argv[0] == "slots":
+        found = False
+        for s in (1, 2):
+            dev = slot_device(s)
+            info = probe_slot(lpac, s)
+            if info:
+                eid = info.get("eidValue", "unknown")
+                ver = (info.get("EUICCInfo2") or {}).get("profileVersion", "")
+                print(f"Slot {s} ({dev}): eUICC detected  EID={eid}  version={ver}", flush=True)
+                found = True
+            else:
+                state = "physical SIM or empty" if os.path.exists(dev) else "proxy unavailable"
+                print(f"Slot {s} ({dev}): no eUICC ({state})", flush=True)
+        return 0 if found else 1
+
+    if slot is None:
+        # Auto-detect the installed removable eUICC slot (prefer slot 1, then slot 2)
+        for s in (1, 2):
+            if probe_slot(lpac, s) is not None:
+                slot = s
+                break
+        if slot is None:
+            print(
+                "cpday11-esim: no removable eUICC detected in Slot 1 or Slot 2 "
+                "(check 'systemctl status mtk-euicc-atd')",
+                file=sys.stderr,
+            )
+            return 1
+
+    dev = slot_device(slot)
+    if not os.path.exists(dev):
+        print(f"cpday11-esim: eUICC AT device {dev} not found", file=sys.stderr)
+        return 1
+
+    env = os.environ.copy()
+    env["LPAC_APDU"] = "at"
+    env["LPAC_APDU_AT_DEVICE"] = dev
+    os.execvpe(lpac, [lpac] + argv, env)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

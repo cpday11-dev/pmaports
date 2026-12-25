@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Standard AOSP apns-conf.xml (version 8) carrier/MVNO supplement for entries
+  absent from upstream AOSP apns-conf.xml. Evaluated alongside apns-conf.xml
+  using standard AOSP mcc/mnc + mvno_type (spn/imsi/gid/iccid) matching rules.
+-->
+<apns version="8">
+  <!-- China Broadnet (CBN, 46015) -->
+  <apn carrier="China Broadnet"
+       mcc="460"
+       mnc="15"
+       apn="cbnnet"
+       type="default,supl"
+       protocol="IPV4V6"
+       roaming_protocol="IPV4V6"
+       carrier_enabled="true" />
+
+  <!-- China Unicom alternate MNC (46006) -->
+  <apn carrier="China Unicom"
+       mcc="460"
+       mnc="06"
+       apn="3gnet"
+       type="default,supl"
+       protocol="IPV4V6"
+       roaming_protocol="IPV4V6"
+       carrier_enabled="true" />
+
+  <!-- China Telecom alternate MNC (46005) -->
+  <apn carrier="China Telecom"
+       mcc="460"
+       mnc="05"
+       apn="ctnet"
+       type="default,supl"
+       protocol="IPV4V6"
+       roaming_protocol="IPV4V6"
+       carrier_enabled="true" />
+
+  <!-- CMLink HK MVNO on CMHK (45412) -->
+  <apn carrier="CMLink"
+       mcc="454"
+       mnc="12"
+       apn="cmlink"
+       type="default,supl"
+       protocol="IPV4V6"
+       roaming_protocol="IPV4V6"
+       mvno_type="spn"
+       mvno_match_data="CMLink"
+       carrier_enabled="true" />
+</apns>

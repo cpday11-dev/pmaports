@@ -373,7 +373,8 @@ static void close_hostless_pcm(int *fd)
 static void run_ucm(struct audd_ctx *ctx, const char *verb,
 		    const char *out_dev, const char *in_dev)
 {
-	gchar *argv[12];
+	/* Up to 6 base args + 3 out_dev + 3 in_dev + NULL = 13 entries */
+	gchar *argv[16];
 	g_autoptr(GError) err = NULL;
 	gint status = 0;
 	int i = 0;
@@ -454,6 +455,41 @@ static bool ccci_aud_wait_ack(struct audd_ctx *ctx, uint16_t expected_msg,
 	return false;
 }
 
+static void set_pcm2_crossbar(struct audd_ctx *ctx, bool enable)
+{
+	static const char *const ctls[] = {
+		"name='ADDA_DL_CH1 PCM_2_CAP_CH1 Switch'",
+		"name='ADDA_DL_CH2 PCM_2_CAP_CH1 Switch'",
+		"name='PCM_2_PB_CH1 ADDA_UL_CH1 Switch'",
+		"name='PCM_2_PB_CH2 ADDA_UL_CH2 Switch'",
+	};
+	char card_str[16];
+	size_t idx;
+
+	snprintf(card_str, sizeof(card_str), "%u", ctx->alsa_card);
+	for (idx = 0; idx < G_N_ELEMENTS(ctls); idx++) {
+		gchar *argv[8];
+		g_autoptr(GError) err = NULL;
+		gint status = 0;
+
+		argv[0] = (gchar *)"/usr/bin/amixer";
+		argv[1] = (gchar *)"-q";
+		argv[2] = (gchar *)"-c";
+		argv[3] = card_str;
+		argv[4] = (gchar *)"cset";
+		argv[5] = (gchar *)ctls[idx];
+		argv[6] = (gchar *)(enable ? "on" : "off");
+		argv[7] = NULL;
+
+		if (!g_spawn_sync(NULL, argv, NULL,
+				  G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+				  NULL, NULL, NULL, NULL, &status, &err)) {
+			fprintf(stderr, "[ccci_audd] amixer(%s) failed: %s\n",
+				ctls[idx], err ? err->message : "unknown");
+		}
+	}
+}
+
 static void speech_start(struct audd_ctx *ctx)
 {
 	if (ctx->speech_active)
@@ -462,6 +498,7 @@ static void speech_start(struct audd_ctx *ctx)
 	fprintf(stdout, "[ccci_audd] activating voice speech (%u Hz, %s)\n",
 		ctx->sample_rate, ctx->voice_out_dev);
 	run_ucm(ctx, "Voice Call", ctx->voice_out_dev, "Mic");
+	set_pcm2_crossbar(ctx, true);
 
 	ctx->pcm_pb_fd = open_hostless_pcm(ctx->alsa_card, ctx->alsa_pcm,
 					   false, ctx->sample_rate);
@@ -475,6 +512,7 @@ static void speech_start(struct audd_ctx *ctx)
 	} else {
 		close_hostless_pcm(&ctx->pcm_cap_fd);
 		close_hostless_pcm(&ctx->pcm_pb_fd);
+		set_pcm2_crossbar(ctx, false);
 		run_ucm(ctx, "HiFi", "Speaker", "Mic");
 	}
 }
@@ -493,6 +531,7 @@ static void speech_stop(struct audd_ctx *ctx)
 	ctx->speech_active = false;
 	close_hostless_pcm(&ctx->pcm_cap_fd);
 	close_hostless_pcm(&ctx->pcm_pb_fd);
+	set_pcm2_crossbar(ctx, false);
 	run_ucm(ctx, "HiFi", "Speaker", "Mic");
 }
 
@@ -606,7 +645,9 @@ static void update_call_state(struct audd_ctx *ctx, const char *path,
 
 	if (call_state_needs_audio(state)) {
 		/* VoLTE/IMS calls stream RTP directly via PipeWire (mtk_volte_rtp) */
-		if (access("/run/mtk-ims-call-active", F_OK) == 0) {
+		if (access("/run/mtk-ims-call-active", F_OK) == 0 ||
+		    access("/run/mtk-ims-call-active-1", F_OK) == 0 ||
+		    access("/run/mtk-ims-call-active-2", F_OK) == 0) {
 			if (ctx->verbose)
 				fprintf(stdout, "[ccci_audd] skipping VoLTE call %s\n", path);
 			return;

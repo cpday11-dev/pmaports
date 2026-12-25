@@ -1,0 +1,10 @@
+#!/usr/sbin/nft -f
+
+table inet filter {
+	chain input {
+		# Allow VoLTE/IMS IPsec (ESP + decrypted IPsec SIP/SMS) and RTP media on ims0/ims1
+		iifname { "ims0", "ims1", "wwan1" } meta l4proto esp accept comment "Allow VoLTE/IMS IPsec ESP"
+		iifname { "ims0", "ims1", "wwan1" } meta ipsec exists accept comment "Allow decrypted VoLTE/IMS SIP/SMS"
+		iifname { "ims0", "ims1", "wwan1" } udp dport 20000-40000 accept comment "Allow VoLTE RTP/RTCP media"
+	}
+}

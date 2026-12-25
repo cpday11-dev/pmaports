@@ -1,0 +1,14 @@
+[Unit]
+Description=MediaTek MT6789 Removable eUICC AT Proxy (SIM1/SIM2)
+After=ccci-fsd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/device-coolpad-cpday11/mtk-euicc-atd
+Restart=always
+RestartSec=3
+RuntimeDirectory=mtk-euicc
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,435 @@
+From 3a137ff1ce5a63964d9f5928f9eaea1118c187d7 Mon Sep 17 00:00:00 2001
+From: mahoshojoHCG <hcgstd@proton.me>
+Date: Sat, 26 Dec 2026 02:45:31 +0800
+Subject: [PATCH 2/2] SystemdSysupdateBackend: add DiscoverNotifier plugin for
+ background update checks
+
+---
+ .../SystemdSysupdateBackend/CMakeLists.txt    |  66 ++++-
+ .../SystemdSysupdateNotifier.cpp              | 267 ++++++++++++++++++
+ .../SystemdSysupdateNotifier.h                |  47 +++
+ 3 files changed, 366 insertions(+), 14 deletions(-)
+ create mode 100644 libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.cpp
+ create mode 100644 libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.h
+
+diff --git a/libdiscover/backends/SystemdSysupdateBackend/CMakeLists.txt b/libdiscover/backends/SystemdSysupdateBackend/CMakeLists.txt
+index a1ec54b..ab86874 100644
+--- a/libdiscover/backends/SystemdSysupdateBackend/CMakeLists.txt
++++ b/libdiscover/backends/SystemdSysupdateBackend/CMakeLists.txt
+@@ -1,15 +1,17 @@
+ # SPDX-License-Identifier: BSD-3-Clause
+ # SPDX-FileCopyrightText: 2025 Lasath Fernando <devel@lasath.org>
+ 
+-set(systemdsysupdate-backend_SRCS
+-    SystemdSysupdateBackend.cpp
+-    SystemdSysupdateBackend.h
+-    SystemdSysupdateResource.cpp
+-    SystemdSysupdateResource.h
++ecm_qt_declare_logging_category(libdiscover-backend-systemdsysupdate-common_SRCS
++    HEADER libdiscover_systemdsysupdate_debug.h
++    IDENTIFIER LIBDISCOVER_BACKEND_SYSTEMDSYSUPDATE_LOG
++    CATEGORY_NAME org.kde.plasma.libdiscover.backend.systemdsysupdate
++    DESCRIPTION "libdiscover (backend - systemdsysupdate)"
++    EXPORT DISCOVER
++)
++
++list(APPEND libdiscover-backend-systemdsysupdate-common_SRCS
+     SysupdateInternal.cpp
+     SysupdateInternal.h
+-    SystemdSysupdateTransaction.cpp
+-    SystemdSysupdateTransaction.h
+ )
+ 
+ set(sysupdate1_xml org.freedesktop.sysupdate1.xml)
+@@ -17,14 +19,30 @@ set_source_files_properties(${sysupdate1_xml} PROPERTIES
+    INCLUDE "SysupdateInternal.h"
+    NA_NAMESPACE TRUE
+ )
+-qt_add_dbus_interface(systemdsysupdate-backend_SRCS ${sysupdate1_xml} sysupdate1)
++qt_add_dbus_interface(libdiscover-backend-systemdsysupdate-common_SRCS ${sysupdate1_xml} sysupdate1)
+ 
+-ecm_qt_declare_logging_category(systemdsysupdate-backend_SRCS
+-    HEADER libdiscover_systemdsysupdate_debug.h
+-    IDENTIFIER LIBDISCOVER_BACKEND_SYSTEMDSYSUPDATE_LOG
+-    CATEGORY_NAME org.kde.plasma.libdiscover.backend.systemdsysupdate
+-    DESCRIPTION "libdiscover (backend - systemdsysupdate)"
+-    EXPORT DISCOVER
++add_library(libdiscover-backend-systemdsysupdate-common STATIC
++    ${libdiscover-backend-systemdsysupdate-common_SRCS}
++)
++set_property(TARGET libdiscover-backend-systemdsysupdate-common PROPERTY POSITION_INDEPENDENT_CODE ON)
++target_include_directories(libdiscover-backend-systemdsysupdate-common
++    PUBLIC
++        ${CMAKE_CURRENT_BINARY_DIR}
++        ${CMAKE_CURRENT_SOURCE_DIR}
++)
++target_link_libraries(libdiscover-backend-systemdsysupdate-common
++    PUBLIC
++        Qt::Core
++        Qt::DBus
++)
++
++set(systemdsysupdate-backend_SRCS
++    SystemdSysupdateBackend.cpp
++    SystemdSysupdateBackend.h
++    SystemdSysupdateResource.cpp
++    SystemdSysupdateResource.h
++    SystemdSysupdateTransaction.cpp
++    SystemdSysupdateTransaction.h
+ )
+ 
+ kcoreaddons_add_plugin(systemdsysupdate-backend SOURCES ${systemdsysupdate-backend_SRCS} INSTALL_NAMESPACE "discover")
+@@ -39,4 +57,24 @@ target_link_libraries(systemdsysupdate-backend
+     QCoro::Core
+     QCoro::DBus
+     QCoro::Network
++    libdiscover-backend-systemdsysupdate-common
++)
++
++kcoreaddons_add_plugin(SystemdSysupdateNotifier
++    SOURCES
++        SystemdSysupdateNotifier.cpp
++        SystemdSysupdateNotifier.h
++    INSTALL_NAMESPACE "discover-notifier"
++)
++
++target_link_libraries(SystemdSysupdateNotifier
++    PRIVATE
++        Discover::Notifiers
++        Qt::Core
++        Qt::DBus
++        Qt::Network
++        QCoro::Core
++        QCoro::DBus
++        libdiscover-backend-systemdsysupdate-common
+ )
++set_target_properties(SystemdSysupdateNotifier PROPERTIES INSTALL_RPATH ${CMAKE_INSTALL_FULL_LIBDIR}/plasma-discover)
+diff --git a/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.cpp b/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.cpp
+new file mode 100644
+index 0000000..d055ecf
+--- /dev/null
++++ b/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.cpp
+@@ -0,0 +1,267 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Coolpad CPDAY11 Contributors
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "SystemdSysupdateNotifier.h"
++#include "SysupdateInternal.h"
++#include "libdiscover_systemdsysupdate_debug.h"
++
++#include <QCoro/QCoroDBusPendingReply>
++#include <QDBusMetaType>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QNetworkInformation>
++#include <QScopeGuard>
++
++#include <array>
++#include <chrono>
++#include <memory>
++
++#define SYSTEMDSYSUPDATE_LOG LIBDISCOVER_BACKEND_SYSTEMDSYSUPDATE_LOG
++
++using namespace std::chrono_literals;
++
++namespace
++{
++constexpr auto SYSUPDATE1_SERVICE = QLatin1String("org.freedesktop.sysupdate1");
++constexpr auto SYSUPDATE1_PATH = QLatin1String("/org/freedesktop/sysupdate1");
++
++bool isTestMode()
++{
++    return qEnvironmentVariableIntValue("DISCOVER_TEST_SYSUPDATE") != 0;
++}
++
++QDBusConnection sysupdateBus()
++{
++    static const QDBusConnection connection = isTestMode() ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
++    return connection;
++}
++
++bool isOnline()
++{
++    if (isTestMode()) {
++        return true;
++    }
++    const auto *info = QNetworkInformation::instance();
++    return !info || info->reachability() == QNetworkInformation::Reachability::Online;
++}
++
++bool isPendingInstalledUpdate(const QString &currentVersion, const QString &candidateVersion, const QString &describeJson)
++{
++    if (candidateVersion.isEmpty() || candidateVersion == currentVersion) {
++        return false;
++    }
++    const QJsonDocument doc = QJsonDocument::fromJson(describeJson.toUtf8());
++    if (!doc.isObject()) {
++        return false;
++    }
++    const QJsonObject obj = doc.object();
++    const bool installed = obj.value(QLatin1String("installed")).toBool();
++    const bool newest = obj.value(QLatin1String("newest")).toBool();
++    const bool pending = obj.value(QLatin1String("pending")).toBool();
++    const bool partial = obj.value(QLatin1String("partial")).toBool();
++    const bool incomplete = obj.value(QLatin1String("incomplete")).toBool();
++    return !partial && !incomplete && newest && (pending || (installed && !currentVersion.isEmpty()));
++}
++} // namespace
++
++SystemdSysupdateNotifier::SystemdSysupdateNotifier(QObject *parent)
++    : BackendNotifierModule(parent)
++    , m_manager(new org::freedesktop::sysupdate1::Manager(SYSUPDATE1_SERVICE, SYSUPDATE1_PATH, sysupdateBus(), this))
++{
++    qDBusRegisterMetaType<Sysupdate::Target>();
++    qDBusRegisterMetaType<Sysupdate::TargetList>();
++
++    m_manager->setInteractiveAuthorizationAllowed(false);
++
++    m_periodicTimer.setInterval(6h);
++    connect(&m_periodicTimer, &QTimer::timeout, this, &SystemdSysupdateNotifier::recheckSystemUpdateNeeded);
++    m_periodicTimer.start();
++
++    m_onlineRecheckTimer.setSingleShot(true);
++    m_onlineRecheckTimer.setInterval(5s);
++    connect(&m_onlineRecheckTimer, &QTimer::timeout, this, &SystemdSysupdateNotifier::recheckSystemUpdateNeeded);
++
++    m_jobSettleTimer.setSingleShot(true);
++    m_jobSettleTimer.setInterval(2s);
++    connect(&m_jobSettleTimer, &QTimer::timeout, this, &SystemdSysupdateNotifier::recheckSystemUpdateNeeded);
++
++    m_retryTimer.setSingleShot(true);
++    connect(&m_retryTimer, &QTimer::timeout, this, &SystemdSysupdateNotifier::recheckSystemUpdateNeeded);
++
++    connect(m_manager, &org::freedesktop::sysupdate1::Manager::JobRemoved, this, [this](qulonglong, const QDBusObjectPath &, int status) {
++        if (status == 0 && !m_checking) {
++            m_jobSettleTimer.start();
++        }
++    });
++
++    if (!QNetworkInformation::instance()) {
++        QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability);
++    }
++    if (auto *info = QNetworkInformation::instance()) {
++        connect(info, &QNetworkInformation::reachabilityChanged, this, [this](QNetworkInformation::Reachability reachability) {
++            if (reachability == QNetworkInformation::Reachability::Online && m_pendingOnlineCheck) {
++                qCInfo(SYSTEMDSYSUPDATE_LOG) << "Network became online; scheduling deferred sysupdate check";
++                m_retryTimer.stop();
++                m_retryCount = 0;
++                m_onlineRecheckTimer.start();
++            }
++        });
++    }
++}
++
++void SystemdSysupdateNotifier::recheckSystemUpdateNeeded()
++{
++    qCDebug(SYSTEMDSYSUPDATE_LOG) << "Notifier checking systemd-sysupdate for updates...";
++    checkForUpdatesAsync();
++}
++
++bool SystemdSysupdateNotifier::hasUpdates()
++{
++    return m_hasUpdates;
++}
++
++bool SystemdSysupdateNotifier::needsReboot() const
++{
++    return m_needsReboot;
++}
++
++void SystemdSysupdateNotifier::scheduleRetry()
++{
++    static constexpr std::array<std::chrono::seconds, 3> backoff = {60s, 180s, 300s};
++    if (m_retryCount >= static_cast<int>(backoff.size())) {
++        return;
++    }
++    const auto delay = backoff[m_retryCount++];
++    qCInfo(SYSTEMDSYSUPDATE_LOG) << "Scheduling sysupdate notifier retry in" << delay.count() << "s";
++    m_retryTimer.start(delay);
++}
++
++QCoro::Task<> SystemdSysupdateNotifier::checkForUpdatesAsync()
++{
++    if (m_checking) {
++        m_recheckQueued = true;
++        co_return;
++    }
++
++    m_checking = true;
++    QPointer<SystemdSysupdateNotifier> self(this);
++    auto finishCheck = qScopeGuard([self] {
++        if (!self) {
++            return;
++        }
++        self->m_checking = false;
++        if (self->m_recheckQueued) {
++            self->m_recheckQueued = false;
++            QTimer::singleShot(0, self.data(), &SystemdSysupdateNotifier::recheckSystemUpdateNeeded);
++        }
++    });
++
++    const auto targetsReply = co_await m_manager->ListTargets();
++    if (!self) {
++        co_return;
++    }
++    if (targetsReply.isError()) {
++        const QString errName = targetsReply.error().name();
++        qCWarning(SYSTEMDSYSUPDATE_LOG) << "Notifier failed to list sysupdate targets:" << errName << targetsReply.error().message();
++        if (errName != QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown")
++            && errName != QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner")) {
++            m_pendingOnlineCheck = true;
++            if (isOnline()) {
++                scheduleRetry();
++            }
++        }
++        co_return;
++    }
++
++    bool foundUpdate = false;
++    bool foundNeedsReboot = false;
++    bool skippedOffline = false;
++    bool anyRemoteError = false;
++
++    const auto targets = targetsReply.value();
++    for (const auto &[targetClass, name, objectPath] : targets) {
++        Q_UNUSED(targetClass);
++        auto target = std::make_unique<org::freedesktop::sysupdate1::Target>(SYSUPDATE1_SERVICE, objectPath.path(), sysupdateBus(), nullptr);
++        target->setInteractiveAuthorizationAllowed(false);
++
++        const auto versionReply = co_await target->GetVersion();
++        if (!self) {
++            co_return;
++        }
++        const QString currentVersion = versionReply.isError() ? QString() : versionReply.value();
++
++        const auto localListReply = co_await target->List(true);
++        if (!self) {
++            co_return;
++        }
++        if (!localListReply.isError()) {
++            for (const QString &ver : localListReply.value()) {
++                if (ver.isEmpty() || ver == currentVersion) {
++                    continue;
++                }
++                const auto descReply = co_await target->Describe(ver, true);
++                if (!self) {
++                    co_return;
++                }
++                if (!descReply.isError() && isPendingInstalledUpdate(currentVersion, ver, descReply.value())) {
++                    foundNeedsReboot = true;
++                    break;
++                }
++            }
++        }
++
++        if (!isOnline()) {
++            qCInfo(SYSTEMDSYSUPDATE_LOG) << "System offline; deferring sysupdate CheckNew for target" << name;
++            skippedOffline = true;
++            continue;
++        }
++
++        const auto checkNewReply = co_await target->CheckNew();
++        if (!self) {
++            co_return;
++        }
++        if (checkNewReply.isError()) {
++            anyRemoteError = true;
++            qCWarning(SYSTEMDSYSUPDATE_LOG) << "Notifier failed to check updates for target" << name << ":" << checkNewReply.error().message();
++            continue;
++        }
++
++        const QString newVersion = checkNewReply.value();
++        qCInfo(SYSTEMDSYSUPDATE_LOG) << "Notifier sysupdate check for target" << name << "current:" << currentVersion << "available:" << newVersion;
++        if (!newVersion.isEmpty()) {
++            foundUpdate = true;
++        }
++    }
++
++    if (foundNeedsReboot != m_needsReboot) {
++        m_needsReboot = foundNeedsReboot;
++        if (m_needsReboot) {
++            qCInfo(SYSTEMDSYSUPDATE_LOG) << "Notifier detected pending installed sysupdate requiring reboot";
++            Q_EMIT needsRebootChanged();
++        }
++    }
++
++    if (!skippedOffline && !anyRemoteError) {
++        m_pendingOnlineCheck = false;
++        m_retryCount = 0;
++        m_retryTimer.stop();
++        if (m_hasUpdates != foundUpdate) {
++            m_hasUpdates = foundUpdate;
++            Q_EMIT foundUpdates();
++        }
++    } else if (skippedOffline) {
++        m_pendingOnlineCheck = true;
++    } else {
++        m_pendingOnlineCheck = true;
++        if (foundUpdate && !m_hasUpdates) {
++            m_hasUpdates = true;
++            Q_EMIT foundUpdates();
++        }
++        scheduleRetry();
++    }
++}
++
++#include "moc_SystemdSysupdateNotifier.cpp"
+diff --git a/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.h b/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.h
+new file mode 100644
+index 0000000..fab845c
+--- /dev/null
++++ b/libdiscover/backends/SystemdSysupdateBackend/SystemdSysupdateNotifier.h
+@@ -0,0 +1,47 @@
++/*
++ *   SPDX-FileCopyrightText: 2026 Coolpad CPDAY11 Contributors
++ *
++ *   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#pragma once
++
++#include "sysupdate1.h"
++
++#include <BackendNotifierModule.h>
++#include <QCoro/QCoroTask>
++#include <QPointer>
++#include <QTimer>
++
++class SystemdSysupdateNotifier : public BackendNotifierModule
++{
++    Q_OBJECT
++    Q_PLUGIN_METADATA(IID DISCOVER_NOTIFIER_IID)
++    Q_INTERFACES(BackendNotifierModule)
++public:
++    explicit SystemdSysupdateNotifier(QObject *parent = nullptr);
++
++    void recheckSystemUpdateNeeded() override;
++    bool hasUpdates() override;
++    bool hasSecurityUpdates() override
++    {
++        return false;
++    }
++    bool needsReboot() const override;
++
++private:
++    QCoro::Task<> checkForUpdatesAsync();
++    void scheduleRetry();
++
++    QPointer<org::freedesktop::sysupdate1::Manager> m_manager;
++    QTimer m_periodicTimer;
++    QTimer m_onlineRecheckTimer;
++    QTimer m_jobSettleTimer;
++    QTimer m_retryTimer;
++    bool m_checking = false;
++    bool m_recheckQueued = false;
++    bool m_pendingOnlineCheck = false;
++    bool m_hasUpdates = false;
++    bool m_needsReboot = false;
++    int m_retryCount = 0;
++};
+-- 
+2.98.0
+

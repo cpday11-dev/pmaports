@@ -1,11 +1,11 @@
 [Unit]
-Description=MediaTek MT6789 Native Linux VoLTE / IMS Daemon (SIP + IPsec + RTP)
+Description=MediaTek MT6789 Native Linux VoLTE / IMS Daemon (SIM1)
 After=ModemManager.service ccci-fsd.service sound.target
 BindsTo=ModemManager.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/lib/device-coolpad-cpday11/mtk-imsd.py run
+ExecStart=/usr/bin/python3 /usr/lib/device-coolpad-cpday11/mtk-imsd.py --slot 1 run
 Restart=always
 RestartSec=5
 StateDirectory=mtk-imsd

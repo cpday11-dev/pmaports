@@ -1,374 +1,873 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """
-Android-style automatic APN provisioning for Coolpad CPDAY11 (Nura / Plasma Mobile).
+Standards-compliant automatic APN provisioning daemon for Coolpad CPDAY11.
 
-Ensures that inserting any SIM card automatically yields a working NetworkManager
-GSM profile without requiring manual APN setup:
-  1. Never modifies or duplicates if the user already has a GSM profile for the SIM
-     (matching gsm.sim-id == ICCID, or a generic profile with empty sim-id).
-  2. Resolves APN in Android priority order:
-     a) Modem LTE initial-attach 3GPP profile (mmcli --3gpp-profile-manager-list),
-        which works for any global carrier/MVNO (e.g. CMLink HK 45412 -> cmlink).
-     b) Built-in CN/HK/MVNO fast fallback table.
-     c) /usr/share/mobile-broadband-provider-info/apns-conf.xml (AOSP format).
-     d) /usr/share/mobile-broadband-provider-info/serviceproviders.xml (GNOME/KDE).
-  3. Creates the NetworkManager GSM profile (autoconnect=yes, roaming allowed so
-     roaming SIMs work immediately; user toggles in Plasma Mobile persist cleanly).
-  4. Watches ModemManager D-Bus signals via dbus-monitor so hot-swapped or
-     PIN-unlocked SIMs are also provisioned automatically with 0% idle CPU.
+Built directly on GLib/GObject Introspection (ModemManager-1.0 + NM-1.0) with
+zero shell-scraping or hardcoded carrier dicts:
+
+  1. Event-driven: watches MM.Manager / MM.Modem / MM.Modem3gpp / NM.Client
+     D-Bus signals directly in a GLib.MainLoop (0% idle CPU, instant reaction
+     to boot, SIM hot-swap, SIM PIN unlock, and LTE EPS attach).
+  2. Standard AOSP / 3GPP carrier & MVNO database resolution:
+     a) Upstream AOSP apns-conf.xml (+ standard AOSP XML supplement) with full
+        MCC/MNC + MVNO matching (spn / imsi wildcard / gid1 / iccid),
+        preferring non-proxy default internet APNs and mapping IPv4/IPv6
+        protocol and credentials cleanly.
+     b) 3GPP LTE network-assigned Initial EPS Bearer
+        (Modem3gpp.InitialEpsBearer, stripped of .mncXXX.mccYYY.gprs operator
+        identifier per 3GPP TS 23.003 §9.1.2 and validated against SIM MCC)
+        for unlisted or private enterprise carriers worldwide.
+     c) Freedesktop mobile-broadband-provider-info (serviceproviders.xml).
+  3. Proper NetworkManager SIM isolation & provenance:
+     - Binds every provisioned profile with gsm.sim-id (ICCID) and
+       gsm.sim-operator-id (MCC+MNC) plus [user] provenance metadata
+       (org.cpday11.autoprov.*), so Plasma Mobile's Cellular Network settings
+       cleanly display only the active SIM's APNs and never overwrite custom
+       user-entered profiles.
+     - Prioritizes the active SIM's profile (+10) and demotes swapped-out SIM
+       profiles (-10), automatically deactivating any mismatched-SIM profile
+       caught in a startup race.
+     - Auto-repairs previously corrupted cross-MCC APNs (detected dynamically
+       from the full AOSP carrier database, e.g. a 460xx SIM stuck on 'cmhk').
 """
 
-import json
+from dataclasses import dataclass
 import os
 import re
-import subprocess
+import signal
 import sys
-import time
 import xml.etree.ElementTree as ET
+
+import gi
+
+gi.require_version("GLib", "2.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("ModemManager", "1.0")
+gi.require_version("NM", "1.0")
+from gi.repository import GLib, Gio, ModemManager as MM, NM  # noqa: E402
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix  # noqa: E402
+except (ImportError, ValueError):
+    GLibUnix = None
+
+AOSP_APNS_FILES = (
+    "/usr/share/device-coolpad-cpday11/apns-conf-overlay.xml",
+    "/usr/share/device-coolpad-cpday11/apns-conf.xml",
+    "/usr/share/mobile-broadband-provider-info/apns-conf.xml",
+)
+SERVICEPROVIDERS_XML = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
 
 SKIP_APNS = {
     "", "--", "ims", "sos", "emergency", "xcap", "hos", "fota", "mms", "ut",
-    "supl", "cbs", "ia", "entitlement", "mcx",
+    "supl", "cbs", "ia", "entitlement", "mcx", "dun",
 }
 
-BUILTIN_FALLBACKS = [
-    # (mcc, mnc, spn_substring_lower_or_None, display_name, apn, user, pwd)
-    ("454", "12", "cmlink", "CMLink", "cmlink", "", ""),
-    ("454", "12", None, "CMHK", "cmhk", "", ""),
-    ("460", "00", None, "China Mobile", "cmnet", "", ""),
-    ("460", "02", None, "China Mobile", "cmnet", "", ""),
-    ("460", "04", None, "China Mobile", "cmnet", "", ""),
-    ("460", "07", None, "China Mobile", "cmnet", "", ""),
-    ("460", "08", None, "China Mobile", "cmnet", "", ""),
-    ("460", "01", None, "China Unicom", "3gnet", "", ""),
-    ("460", "06", None, "China Unicom", "3gnet", "", ""),
-    ("460", "09", None, "China Unicom", "3gnet", "", ""),
-    ("460", "03", None, "China Telecom", "ctnet", "", ""),
-    ("460", "05", None, "China Telecom", "ctnet", "", ""),
-    ("460", "11", None, "China Telecom", "ctnet", "", ""),
-    ("460", "15", None, "China Broadnet", "cbnnet", "", ""),
-]
+GPRS_SUFFIX_RE = re.compile(r"\.mnc(\d{2,3})\.mcc(\d{3})\.gprs$", re.IGNORECASE)
 
-APNS_CONF_XML = "/usr/share/mobile-broadband-provider-info/apns-conf.xml"
-SERVICEPROVIDERS_XML = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
-LOGGED_EXISTING: set[tuple[str, str]] = set()
+USER_KEY_MANAGED = "org.cpday11.autoprov-managed"
+USER_KEY_SIM_ID = "org.cpday11.autoprov-sim-id"
+USER_KEY_MCCMNC = "org.cpday11.autoprov-mccmnc"
+USER_KEY_SOURCE = "org.cpday11.autoprov-source"
 
 
 def log(msg: str) -> None:
     print(f"[cpday11-apn-autoprov] {msg}", flush=True)
 
 
-def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str]:
-    try:
-        cp = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, check=False
-        )
-        return cp.returncode, cp.stdout
-    except Exception as exc:
-        log(f"command {cmd[0]} failed: {exc}")
-        return 1, ""
+@dataclass(frozen=True)
+class ApnEntry:
+    carrier: str
+    mcc: str
+    mnc: str
+    apn: str
+    user: str = ""
+    password: str = ""
+    protocol: str = "IPV4V6"
+    proxy: str = ""
+    mvno_type: str = ""
+    mvno_match_data: str = ""
+    types: frozenset[str] = frozenset({"default"})
+    source: str = "aosp-apns-conf"
 
 
-def run_json(cmd: list[str], timeout: int = 15):
-    rc, out = run_cmd(cmd, timeout=timeout)
-    if rc != 0 or not out.strip():
+class CarrierDatabase:
+    """Standard AOSP apns-conf.xml + Freedesktop serviceproviders.xml resolver."""
+
+    def __init__(self) -> None:
+        self.by_plmn: dict[tuple[str, str], list[ApnEntry]] = {}
+        self.apn_mccs: dict[str, set[str]] = {}
+        self._load_aosp_databases()
+
+    def _load_aosp_databases(self) -> None:
+        loaded_count = 0
+        for path in AOSP_APNS_FILES:
+            if not os.path.isfile(path):
+                continue
+            # Avoid mixing outdated GNOME apns-conf.xml when full AOSP DB is present
+            if (
+                path == "/usr/share/mobile-broadband-provider-info/apns-conf.xml"
+                and loaded_count > 50
+            ):
+                continue
+            try:
+                root = ET.parse(path).getroot()
+            except Exception as exc:
+                log(f"failed parsing {path}: {exc}")
+                continue
+            src = os.path.basename(path)
+            for elem in root.findall("apn"):
+                a = elem.attrib
+                if a.get("carrier_enabled", "true").strip().lower() in ("false", "0"):
+                    continue
+                mcc = a.get("mcc", "").strip()
+                mnc = a.get("mnc", "").strip()
+                apn = a.get("apn", "").strip()
+                if not mcc or not mnc or not apn:
+                    continue
+                apn_l = apn.lower()
+                if apn_l in SKIP_APNS:
+                    continue
+                raw_types = a.get("type", "default")
+                types = frozenset(
+                    t.strip().lower() for t in raw_types.split(",") if t.strip()
+                )
+                if "default" not in types and "*" not in types:
+                    continue
+                entry = ApnEntry(
+                    carrier=a.get("carrier", "").strip() or apn,
+                    mcc=mcc,
+                    mnc=mnc,
+                    apn=apn,
+                    user=a.get("user", "").strip(),
+                    password=a.get("password", "").strip(),
+                    protocol=(a.get("protocol", "") or "IPV4V6").strip().upper(),
+                    proxy=a.get("proxy", "").strip(),
+                    mvno_type=a.get("mvno_type", "").strip().lower(),
+                    mvno_match_data=a.get("mvno_match_data", "").strip(),
+                    types=types,
+                    source=src,
+                )
+                self.by_plmn.setdefault((mcc, mnc), []).append(entry)
+                self.apn_mccs.setdefault(apn_l, set()).add(mcc)
+                loaded_count += 1
+        log(f"loaded {loaded_count} default APN entries across {len(self.by_plmn)} PLMNs")
+
+    def is_foreign_carrier_apn(self, apn: str, mcc: str) -> bool:
+        """True if `apn` is a known carrier-specific APN exclusively belonging
+        to other MCC(s) and never to `mcc` (e.g. 'cmhk' on a 460xx SIM)."""
+        if not apn or not mcc:
+            return False
+        mccs = self.apn_mccs.get(apn.strip().lower())
+        if not mccs:
+            return False
+        # Generic global names like 'internet' appear in many MCCs (mcc in mccs
+        # or >3 countries); only flag carrier-exclusive cross-MCC mismatches.
+        return mcc not in mccs and len(mccs) <= 3
+
+    @staticmethod
+    def _mvno_matches(entry: ApnEntry, imsi: str, spn: str, gid1: str, iccid: str) -> bool:
+        mt = entry.mvno_type
+        md = entry.mvno_match_data
+        if not mt or not md:
+            return False
+        if mt == "spn":
+            if not spn:
+                return False
+            if spn.lower() == md.lower():
+                return True
+            try:
+                return bool(re.fullmatch(md, spn, re.IGNORECASE))
+            except re.error:
+                return md.lower() in spn.lower()
+        if mt == "imsi":
+            if not imsi or len(imsi) < len(md):
+                return False
+            for want, got in zip(md.lower(), imsi.lower()):
+                if want != "x" and want != got:
+                    return False
+            return True
+        if mt == "gid":
+            if not gid1:
+                return False
+            return gid1.lower().startswith(md.lower())
+        if mt == "iccid":
+            if not iccid:
+                return False
+            return iccid.lower().startswith(md.lower())
+        return False
+
+    @staticmethod
+    def _score_entry(entry: ApnEntry, is_mvno: bool) -> tuple[int, int, int, int, int]:
+        """Higher tuple wins: MVNO match > non-proxy > non-WAP > IPv4v6 > non-2G."""
+        apn_l = entry.apn.lower()
+        car_l = entry.carrier.lower()
+        no_proxy = 1 if not entry.proxy else 0
+        not_wap = 0 if ("wap" in apn_l or "wap" in car_l) else 1
+        not_2g = 0 if ("2g" in car_l or apn_l == "uninet") else 1
+        dual_stack = 1 if entry.protocol == "IPV4V6" else 0
+        return (1 if is_mvno else 0, no_proxy, not_wap, not_2g, dual_stack)
+
+    def lookup_aosp(
+        self, mcc: str, mnc: str, imsi: str, spn: str, gid1: str, iccid: str
+    ) -> ApnEntry | None:
+        if not mcc or not mnc:
+            return None
+        # Try exact MNC and zero-padded/unpadded 2/3-digit variants per 3GPP
+        candidates: list[ApnEntry] = []
+        seen_mncs = []
+        for m in (mnc, mnc.zfill(2), mnc.lstrip("0") or "0"):
+            if m not in seen_mncs:
+                seen_mncs.append(m)
+                candidates.extend(self.by_plmn.get((mcc, m), ()))
+        if not candidates:
+            return None
+
+        mvno_hits: list[tuple[tuple, ApnEntry]] = []
+        mno_hits: list[tuple[tuple, ApnEntry]] = []
+        for entry in candidates:
+            if entry.mvno_type:
+                if self._mvno_matches(entry, imsi, spn, gid1, iccid):
+                    mvno_hits.append((self._score_entry(entry, True), entry))
+            else:
+                mno_hits.append((self._score_entry(entry, False), entry))
+
+        if mvno_hits:
+            mvno_hits.sort(key=lambda x: x[0], reverse=True)
+            return mvno_hits[0][1]
+        if mno_hits:
+            mno_hits.sort(key=lambda x: x[0], reverse=True)
+            return mno_hits[0][1]
         return None
-    try:
-        return json.loads(out)
-    except Exception:
-        return None
 
+    def lookup_serviceproviders(self, mcc: str, mnc: str, spn: str) -> ApnEntry | None:
+        if not mcc or not mnc or not os.path.isfile(SERVICEPROVIDERS_XML):
+            return None
+        try:
+            root = ET.parse(SERVICEPROVIDERS_XML).getroot()
+        except Exception:
+            return None
+        spn_l = spn.lower()
+        best: ApnEntry | None = None
+        for provider in root.findall(".//provider"):
+            pname_el = provider.find("name")
+            pname = (pname_el.text or "").strip() if pname_el is not None else ""
+            gsm = provider.find("gsm")
+            if gsm is None:
+                continue
+            if not any(
+                nid.attrib.get("mcc") == mcc and nid.attrib.get("mnc") == mnc
+                for nid in gsm.findall("network-id")
+            ):
+                continue
+            for apn_el in gsm.findall("apn"):
+                apn = apn_el.attrib.get("value", "").strip()
+                if not apn or apn.lower() in SKIP_APNS:
+                    continue
+                usage = apn_el.find("usage")
+                if usage is not None and usage.attrib.get("type", "internet") != "internet":
+                    continue
+                user_el = apn_el.find("username")
+                pwd_el = apn_el.find("password")
+                cand = ApnEntry(
+                    carrier=pname or spn or apn,
+                    mcc=mcc,
+                    mnc=mnc,
+                    apn=apn,
+                    user=(user_el.text or "").strip() if user_el is not None else "",
+                    password=(pwd_el.text or "").strip() if pwd_el is not None else "",
+                    protocol="IPV4V6",
+                    source="serviceproviders.xml",
+                )
+                if spn_l and pname and spn_l in pname.lower():
+                    return cand
+                if best is None:
+                    best = cand
+        return best
 
-def list_modem_ids() -> list[str]:
-    data = run_json(["mmcli", "-L", "-J"])
-    if not data:
-        return []
-    ids = []
-    for path in data.get("modem-list", []):
-        m = re.search(r"/Modem/(\d+)$", str(path))
+    def normalize_network_apn(self, raw_apn: str, mcc: str) -> str | None:
+        apn = raw_apn.strip().strip('"').strip("'").strip()
+        if not apn:
+            return None
+        m = GPRS_SUFFIX_RE.search(apn)
         if m:
-            ids.append(m.group(1))
-    return ids
+            if mcc and m.group(2) != mcc:
+                log(f"rejecting cross-MCC initial EPS APN '{apn}' for SIM mcc={mcc}")
+                return None
+            apn = apn[:m.start()].strip()
+        apn_l = apn.lower()
+        if not apn_l or apn_l in SKIP_APNS:
+            return None
+        if self.is_foreign_carrier_apn(apn_l, mcc):
+            log(f"rejecting foreign-carrier initial EPS APN '{apn}' for SIM mcc={mcc}")
+            return None
+        return apn_l
 
 
-def has_existing_gsm_profile(iccid: str) -> bool:
-    rc, out = run_cmd(["nmcli", "-t", "-f", "UUID,TYPE", "con", "show"])
-    if rc != 0:
-        return False
-    for line in out.splitlines():
-        parts = line.split(":", 1)
-        if len(parts) != 2 or parts[1] != "gsm":
-            continue
-        uuid = parts[0]
-        rc2, props = run_cmd(
-            ["nmcli", "-t", "-f", "gsm.sim-id,gsm.apn", "con", "show", uuid]
-        )
-        if rc2 != 0:
-            continue
-        sim_id = ""
-        apn = ""
-        for pline in props.splitlines():
-            if pline.startswith("gsm.sim-id:"):
-                sim_id = pline.split(":", 1)[1].strip()
-            elif pline.startswith("gsm.apn:"):
-                apn = pline.split(":", 1)[1].strip()
-        if iccid and sim_id == iccid:
-            return True
-        if not sim_id and apn:
-            return True
-    return False
+def bytes_to_hex(val) -> str:
+    if not val:
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return val.hex().upper()
+    if hasattr(val, "get_data"):
+        data = val.get_data()
+        return data.hex().upper() if data else ""
+    return ""
 
 
-def apn_from_3gpp_profiles(modem_id: str) -> str | None:
-    data = run_json(["mmcli", "-m", modem_id, "--3gpp-profile-manager-list", "-J"])
-    if not data:
-        return None
-    entries = (
-        data.get("modem", {})
-        .get("3gpp", {})
-        .get("profile-manager", {})
-        .get("list", [])
-    )
-    for entry in entries:
-        if isinstance(entry, dict):
-            apn = str(entry.get("apn", "")).strip()
-        else:
-            m = re.search(r"\bapn:\s*([^,\s]+)", str(entry))
-            apn = m.group(1).strip() if m else ""
-        if apn and apn.lower() not in SKIP_APNS:
-            return apn
-    return None
+def clean_display_name(spn: str, entry: ApnEntry) -> str:
+    if spn:
+        return spn
+    name = re.sub(r"\s+GPRS$", "", entry.carrier, flags=re.IGNORECASE).strip()
+    return name or entry.apn
 
 
-def apn_from_builtin(mcc: str, mnc: str, spn: str) -> tuple[str, str, str, str] | None:
-    spn_l = spn.lower()
-    for b_mcc, b_mnc, b_spn, name, apn, user, pwd in BUILTIN_FALLBACKS:
-        if b_mcc == mcc and b_mnc == mnc:
-            if b_spn is None or (spn_l and b_spn in spn_l):
-                return name, apn, user, pwd
-    return None
-
-
-def apn_from_apns_conf(mcc: str, mnc: str, spn: str) -> tuple[str, str, str, str] | None:
-    if not os.path.isfile(APNS_CONF_XML):
-        return None
-    try:
-        root = ET.parse(APNS_CONF_XML).getroot()
-    except Exception:
-        return None
-    spn_l = spn.lower()
-    best = None
-    for elem in root.findall("apn"):
-        if elem.attrib.get("mcc") != mcc or elem.attrib.get("mnc") != mnc:
-            continue
-        apn = elem.attrib.get("apn", "").strip()
-        if not apn or apn.lower() in SKIP_APNS:
-            continue
-        types = {t.strip().lower() for t in elem.attrib.get("type", "default").split(",")}
-        if "default" not in types and "*" not in types:
-            continue
-        carrier = elem.attrib.get("carrier", "").strip() or spn or apn
-        user = elem.attrib.get("user", "").strip()
-        pwd = elem.attrib.get("password", "").strip()
-        cand = (carrier, apn, user, pwd)
-        if spn_l and spn_l in carrier.lower():
-            return cand
-        if best is None:
-            best = cand
-    return best
-
-
-def apn_from_serviceproviders(mcc: str, mnc: str, spn: str) -> tuple[str, str, str, str] | None:
-    if not os.path.isfile(SERVICEPROVIDERS_XML):
-        return None
-    try:
-        root = ET.parse(SERVICEPROVIDERS_XML).getroot()
-    except Exception:
-        return None
-    spn_l = spn.lower()
-    best = None
-    for provider in root.findall(".//provider"):
-        pname_el = provider.find("name")
-        pname = (pname_el.text or "").strip() if pname_el is not None else ""
-        gsm = provider.find("gsm")
-        if gsm is None:
-            continue
-        matched = any(
-            nid.attrib.get("mcc") == mcc and nid.attrib.get("mnc") == mnc
-            for nid in gsm.findall("network-id")
-        )
-        if not matched:
-            continue
-        for apn_el in gsm.findall("apn"):
-            apn = apn_el.attrib.get("value", "").strip()
-            if not apn or apn.lower() in SKIP_APNS:
-                continue
-            usage = apn_el.find("usage")
-            if usage is not None and usage.attrib.get("type", "internet") != "internet":
-                continue
-            user_el = apn_el.find("username")
-            pwd_el = apn_el.find("password")
-            user = (user_el.text or "").strip() if user_el is not None else ""
-            pwd = (pwd_el.text or "").strip() if pwd_el is not None else ""
-            cand = (pname or spn or apn, apn, user, pwd)
-            if spn_l and pname and spn_l in pname.lower():
-                return cand
-            if best is None:
-                best = cand
-    return best
-
-
-def provision_modem(modem_id: str, wait_attach: bool = True) -> bool:
-    mdata = run_json(["mmcli", "-m", modem_id, "-J"])
-    if not mdata:
-        return False
-    modem = mdata.get("modem", {})
-    sim_path = str(modem.get("generic", {}).get("sim", ""))
-    sim_m = re.search(r"/SIM/(\d+)$", sim_path)
-    if not sim_m:
-        return False
-    sim_id = sim_m.group(1)
-
-    sdata = run_json(["mmcli", "-i", sim_id, "-J"])
-    if not sdata:
-        return False
-    props = sdata.get("sim", {}).get("properties", {})
-    if str(props.get("active", "")).lower() != "yes":
-        return False
-
-    iccid = str(props.get("iccid", "")).strip()
-    if iccid == "--":
-        iccid = ""
-    imsi = str(props.get("imsi", "")).strip()
-    if imsi == "--":
-        imsi = ""
-    if not iccid and not imsi:
-        return False
-
-    if has_existing_gsm_profile(iccid):
-        sim_key = (modem_id, iccid or imsi)
-        if sim_key not in LOGGED_EXISTING:
-            LOGGED_EXISTING.add(sim_key)
-            log(f"modem{modem_id}: GSM profile already configured for SIM {iccid or imsi}")
-        return True
-
-    op_code = str(props.get("operator-code", "")).strip()
-    if op_code in ("", "--") and len(imsi) >= 5:
-        op_code = imsi[:5]
-    mcc = op_code[:3] if len(op_code) >= 5 else ""
-    mnc = op_code[3:] if len(op_code) >= 5 else ""
-    spn = str(props.get("operator-name", "")).strip()
-    if spn == "--":
-        spn = ""
-
-    # Wait briefly for LTE packet service attach so the modem populates 3GPP profile 0
-    if wait_attach:
-        for _ in range(10):
-            ps = str(modem.get("3gpp", {}).get("packet-service-state", "")).lower()
-            if ps == "attached":
-                break
-            time.sleep(1)
-            mdata = run_json(["mmcli", "-m", modem_id, "-J"])
-            if not mdata:
-                break
-            modem = mdata.get("modem", {})
-
-    name = spn or ""
-    apn = ""
-    user = ""
-    pwd = ""
-    source = ""
-
-    net_apn = apn_from_3gpp_profiles(modem_id)
-    if net_apn:
-        apn = net_apn
-        name = spn or net_apn
-        source = "3gpp-profile-manager"
+def apply_ip_protocol(s_ip4: NM.SettingIP4Config, s_ip6: NM.SettingIP6Config, proto: str) -> None:
+    p = (proto or "IPV4V6").upper()
+    if p == "IP":
+        s_ip4.props.method = NM.SETTING_IP4_CONFIG_METHOD_AUTO
+        s_ip6.props.method = NM.SETTING_IP6_CONFIG_METHOD_IGNORE
+    elif p == "IPV6":
+        s_ip4.props.method = NM.SETTING_IP4_CONFIG_METHOD_DISABLED
+        s_ip6.props.method = NM.SETTING_IP6_CONFIG_METHOD_AUTO
     else:
-        for label, fn in (
-            ("builtin", apn_from_builtin),
-            ("apns-conf.xml", apn_from_apns_conf),
-            ("serviceproviders.xml", apn_from_serviceproviders),
-        ):
-            res = fn(mcc, mnc, spn) if (mcc and mnc) else None
-            if res:
-                cand_name, apn, user, pwd = res
-                name = spn or cand_name or apn
-                source = label
-                break
+        s_ip4.props.method = NM.SETTING_IP4_CONFIG_METHOD_AUTO
+        s_ip6.props.method = NM.SETTING_IP6_CONFIG_METHOD_AUTO
 
-    if not apn:
-        log(f"modem{modem_id}: could not resolve APN for SIM {iccid or imsi} (mccmnc={op_code}, spn='{spn}')")
+
+class AutoApnDaemon:
+    def __init__(self) -> None:
+        self.db = CarrierDatabase()
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.nm = NM.Client.new(None)
+        self.mm = MM.Manager.new_sync(
+            self.bus, Gio.DBusObjectManagerClientFlags.NONE, None
+        )
+        self.watched_modems: set[str] = set()
+        self.logged_existing: set[tuple[str, str]] = set()
+        self.provisioning_sims: set[str] = set()
+        self.preferred_gsm_uuid: str | None = None
+        self.pending_source_id: int = 0
+
+        self.mm.connect("object-added", self._on_mm_object_added)
+        self.mm.connect("object-removed", self._on_mm_object_removed)
+        self.nm.connect("notify::nm-running", self._on_nm_changed)
+        self.nm.connect("device-added", self._on_nm_changed)
+        self.nm.connect("active-connection-added", self._on_active_connection_added)
+
+        for obj in self.mm.get_objects():
+            self._watch_modem_object(obj)
+
+    def _schedule_reconcile(self, delay_ms: int = 400) -> None:
+        if self.pending_source_id:
+            GLib.source_remove(self.pending_source_id)
+        self.pending_source_id = GLib.timeout_add(delay_ms, self._run_reconcile)
+
+    def _run_reconcile(self) -> bool:
+        self.pending_source_id = 0
+        objs = sorted(self.mm.get_objects(), key=lambda o: o.get_object_path())
+        active_sim_iccids_ordered: list[str] = []
+        active_sim_iccids: set[str] = set()
+        for obj in objs:
+            modem = obj.get_modem()
+            if not modem:
+                continue
+            try:
+                sim = modem.get_sim_sync(None)
+                if sim and sim.get_active():
+                    iccid = (sim.get_identifier() or "").strip()
+                    if iccid and iccid not in active_sim_iccids:
+                        active_sim_iccids.add(iccid)
+                        active_sim_iccids_ordered.append(iccid)
+            except Exception:
+                pass
+        self._reconcile_dsds_single_autoconnect(active_sim_iccids_ordered)
+        for obj in objs:
+            try:
+                self.reconcile_modem(obj, active_sim_iccids)
+            except Exception as exc:
+                log(f"reconcile error on {obj.get_object_path()}: {exc}")
         return False
 
-    cmd = [
-        "nmcli", "con", "add",
-        "type", "gsm",
-        "ifname", "*",
-        "con-name", name,
-        "gsm.apn", apn,
-        "gsm.home-only", "no",
-        "ipv4.method", "auto",
-        "ipv6.method", "auto",
-        "connection.autoconnect", "yes",
-    ]
-    if iccid:
-        cmd += ["gsm.sim-id", iccid]
-    if user:
-        cmd += ["gsm.username", user]
-    if pwd:
-        cmd += ["gsm.password", pwd]
+    def _watch_modem_object(self, obj: MM.Object) -> None:
+        path = obj.get_object_path()
+        if path in self.watched_modems:
+            return
+        self.watched_modems.add(path)
+        modem = obj.get_modem()
+        if modem:
+            modem.connect("notify::sim", lambda *_: self._schedule_reconcile())
+            modem.connect("notify::state", lambda *_: self._schedule_reconcile())
+        m3 = obj.get_modem_3gpp()
+        if m3:
+            m3.connect("notify::packet-service-state", lambda *_: self._schedule_reconcile())
+            m3.connect("notify::initial-eps-bearer", lambda *_: self._schedule_reconcile())
 
-    rc, out = run_cmd(cmd)
-    if rc == 0:
-        log(f"modem{modem_id}: auto-provisioned GSM profile '{name}' (apn={apn}, sim-id={iccid or '-'}, via={source})")
-        return True
-    log(f"modem{modem_id}: nmcli failed (rc={rc}): {out.strip()}")
-    return False
+    def _on_mm_object_added(self, _mgr, obj: MM.Object) -> None:
+        self._watch_modem_object(obj)
+        self._schedule_reconcile()
 
+    def _on_mm_object_removed(self, _mgr, obj: MM.Object) -> None:
+        self.watched_modems.discard(obj.get_object_path())
 
-def provision_all(wait_attach: bool = True) -> bool:
-    ok_any = False
-    for mid in list_modem_ids():
-        if provision_modem(mid, wait_attach=wait_attach):
-            ok_any = True
-    return ok_any
+    def _on_nm_changed(self, *_args) -> None:
+        self._schedule_reconcile(800)
 
+    def _on_active_connection_added(self, _client, ac: NM.ActiveConnection) -> None:
+        if ac and ac.get_connection_type() == "gsm":
+            con = ac.get_connection()
+            s_con = con.get_setting_connection() if con else None
+            # A profile with autoconnect=False can only become active via an
+            # explicit user switch (UI/CLI); promote it as the new data SIM.
+            if s_con and not s_con.get_autoconnect():
+                uuid = ac.get_uuid()
+                if uuid:
+                    self.preferred_gsm_uuid = uuid
+                    self._schedule_reconcile(150)
+                    return
+        self._schedule_reconcile(800)
 
-def watch_dbus() -> None:
-    if not os.path.exists("/usr/sbin/dbus-monitor") and not os.path.exists("/usr/bin/dbus-monitor"):
-        return
-    dbus_mon = "/usr/sbin/dbus-monitor" if os.path.exists("/usr/sbin/dbus-monitor") else "/usr/bin/dbus-monitor"
-    proc = subprocess.Popen(
-        [dbus_mon, "--system", "type='signal',sender='org.freedesktop.ModemManager1'"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
-    last_check = 0.0
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        if (
-            "InterfacesAdded" in line
-            or "org.freedesktop.ModemManager1.Modem" in line
-            or "org.freedesktop.ModemManager1.Sim" in line
-        ):
-            now = time.monotonic()
-            if now - last_check >= 3.0:
-                last_check = now
-                provision_all(wait_attach=False)
+    def _reconcile_dsds_single_autoconnect(self, installed_iccids_ordered: list[str]) -> None:
+        """Ensure at most ONE installed SIM profile has autoconnect=True so NM
+        never triggers a boot-time or SIM-switch +EDALLOW tug-of-war."""
+        if len(installed_iccids_ordered) < 2:
+            return
 
+        installed_set = set(installed_iccids_ordered)
+        gsm_conns = [
+            c for c in self.nm.get_connections() if c.get_connection_type() == "gsm"
+        ]
+        installed_conns = []
+        for c in gsm_conns:
+            s_gsm = c.get_setting_gsm()
+            s_con = c.get_setting_connection()
+            if not s_gsm or not s_con:
+                continue
+            c_sim = (s_gsm.get_sim_id() or "").strip()
+            if c_sim and c_sim in installed_set:
+                installed_conns.append(c)
 
-def main() -> int:
-    # Wait up to 60s at boot for ModemManager + SIM + NetworkManager
-    for attempt in range(30):
-        rc, _ = run_cmd(["nmcli", "-t", "general", "status"])
-        if rc == 0 and provision_all(wait_attach=True):
-            break
-        time.sleep(2)
-    watch_dbus()
-    return 0
+        if not installed_conns:
+            return
+
+        active_by_uuid = {
+            ac.get_uuid(): ac
+            for ac in self.nm.get_active_connections()
+            if ac.get_connection_type() == "gsm"
+        }
+
+        # Pick the single preferred installed-SIM profile:
+        # 1. Explicit user switch (preferred_gsm_uuid) if still installed
+        # 2. Sole existing autoconnect=True profile (persisted user preference)
+        # 3. Lowest-index SIM slot (SIM1) when 0 or 2+ profiles have autoconnect=True
+        chosen: NM.RemoteConnection | None = None
+        if self.preferred_gsm_uuid:
+            chosen = next(
+                (c for c in installed_conns if c.get_uuid() == self.preferred_gsm_uuid),
+                None,
+            )
+            if chosen is None:
+                self.preferred_gsm_uuid = None
+
+        auto_conns = [
+            c for c in installed_conns if c.get_setting_connection().get_autoconnect()
+        ]
+        if chosen is None and len(auto_conns) == 1:
+            chosen = auto_conns[0]
+
+        if chosen is None:
+            slot_rank = {iccid: i for i, iccid in enumerate(installed_iccids_ordered)}
+            pool = auto_conns or installed_conns
+            pool.sort(
+                key=lambda c: (
+                    slot_rank.get((c.get_setting_gsm().get_sim_id() or "").strip(), 99),
+                    -c.get_setting_connection().get_autoconnect_priority(),
+                )
+            )
+            chosen = pool[0]
+
+        chosen_uuid = chosen.get_uuid()
+        chosen_sim = (chosen.get_setting_gsm().get_sim_id() or "").strip()
+        for c in installed_conns:
+            s_con = c.get_setting_connection()
+            if c.get_uuid() == chosen_uuid:
+                if not s_con.get_autoconnect() or s_con.get_autoconnect_priority() < 10:
+                    clone = NM.SimpleConnection.new_clone(c)
+                    sc = clone.get_setting_connection()
+                    sc.props.autoconnect = True
+                    sc.props.autoconnect_priority = 10
+                    self._commit_connection(c, clone, f"set primary data SIM '{c.get_id()}'")
+                    log(f"DSDS primary data SIM set to '{c.get_id()}' (sim-id={chosen_sim})")
+            else:
+                if s_con.get_autoconnect() or s_con.get_autoconnect_priority() >= 10:
+                    clone = NM.SimpleConnection.new_clone(c)
+                    sc = clone.get_setting_connection()
+                    sc.props.autoconnect = False
+                    sc.props.autoconnect_priority = 5
+                    self._commit_connection(c, clone, f"demote secondary SIM '{c.get_id()}'")
+                    log(
+                        f"DSDS secondary data SIM '{c.get_id()}' set to manual-switch "
+                        f"(autoconnect=False)"
+                    )
+                ac = active_by_uuid.get(c.get_uuid())
+                if ac:
+                    log(
+                        f"DSDS deactivating non-primary data SIM '{c.get_id()}' "
+                        f"(primary='{chosen.get_id()}')"
+                    )
+                    self._deactivate_active(ac, c.get_id())
+
+    def _find_nm_modem_device(self, modem_path: str):
+        for dev in self.nm.get_devices():
+            if dev.get_udi() == modem_path:
+                return dev
+        return None
+
+    def _initial_eps_apn(self, m3, mcc: str) -> str | None:
+        if not m3:
+            return None
+        try:
+            if m3.get_packet_service_state() != MM.Modem3gppPacketServiceState.ATTACHED:
+                return None
+            bearer = m3.get_initial_eps_bearer_sync(None)
+            if not bearer:
+                return None
+            props = bearer.get_properties()
+            raw_apn = props.get_apn() if props else None
+            if raw_apn:
+                return self.db.normalize_network_apn(raw_apn, mcc)
+        except Exception:
+            pass
+        return None
+
+    def _resolve_carrier_apn(
+        self, m3, mcc: str, mnc: str, imsi: str, spn: str, gid1: str, iccid: str
+    ) -> ApnEntry | None:
+        # 1. Full AOSP apns-conf.xml (+ overlay) with standard MVNO matching
+        entry = self.db.lookup_aosp(mcc, mnc, imsi, spn, gid1, iccid)
+        if entry:
+            return entry
+
+        # 2. 3GPP network-assigned LTE Initial EPS Bearer (unlisted/private carriers)
+        net_apn = self._initial_eps_apn(m3, mcc)
+        if net_apn:
+            return ApnEntry(
+                carrier=spn or net_apn,
+                mcc=mcc,
+                mnc=mnc,
+                apn=net_apn,
+                protocol="IPV4V6",
+                source="3gpp-initial-eps-bearer",
+            )
+
+        # 3. Freedesktop mobile-broadband-provider-info fallback
+        return self.db.lookup_serviceproviders(mcc, mnc, spn)
+
+    def _commit_connection(self, remote_con: NM.RemoteConnection, clone: NM.SimpleConnection, desc: str) -> None:
+        remote_con.replace_settings_from_connection(clone)
+
+        def on_done(con, res, _data):
+            try:
+                con.commit_changes_finish(res)
+            except Exception as exc:
+                log(f"failed updating connection ({desc}): {exc}")
+
+        remote_con.commit_changes_async(True, None, on_done, None)
+
+    def _activate_connection(self, remote_con: NM.RemoteConnection, modem_path: str) -> None:
+        if not self.nm.wwan_get_enabled():
+            return
+        dev = self._find_nm_modem_device(modem_path)
+
+        def on_done(client, res, _data):
+            try:
+                client.activate_connection_finish(res)
+            except Exception as exc:
+                log(f"activate '{remote_con.get_id()}' note: {exc}")
+
+        self.nm.activate_connection_async(remote_con, dev, None, None, on_done, None)
+
+    def _deactivate_active(self, ac: NM.ActiveConnection, name: str) -> None:
+        def on_done(client, res, _data):
+            try:
+                client.deactivate_connection_finish(res)
+            except Exception as exc:
+                log(f"deactivate '{name}' note: {exc}")
+
+        self.nm.deactivate_connection_async(ac, None, on_done, None)
+
+    def reconcile_modem(self, obj: MM.Object, active_sim_iccids: set[str] | None = None) -> None:
+        modem = obj.get_modem()
+        m3 = obj.get_modem_3gpp()
+        if not modem:
+            return
+        modem_path = obj.get_object_path()
+        installed_iccids = active_sim_iccids if active_sim_iccids is not None else set()
+        this_dev = self._find_nm_modem_device(modem_path)
+
+        try:
+            sim = modem.get_sim_sync(None)
+        except Exception:
+            return
+        if not sim or not sim.get_active():
+            return
+
+        iccid = (sim.get_identifier() or "").strip()
+        imsi = (sim.get_imsi() or "").strip()
+        if not iccid and not imsi:
+            return
+        if iccid:
+            installed_iccids = installed_iccids | {iccid}
+
+        op_code = (sim.get_operator_identifier() or "").strip()
+        if not op_code and len(imsi) >= 5:
+            op_code = imsi[:5]
+        mcc = op_code[:3] if len(op_code) >= 5 else ""
+        mnc = op_code[3:] if len(op_code) >= 5 else ""
+        spn = (sim.get_operator_name() or "").strip()
+        gid1 = bytes_to_hex(sim.get_gid1())
+
+        gsm_conns = [
+            c for c in self.nm.get_connections() if c.get_connection_type() == "gsm"
+        ]
+        active_by_uuid = {
+            ac.get_uuid(): ac
+            for ac in self.nm.get_active_connections()
+            if ac.get_connection_type() == "gsm"
+        }
+
+        matching: list[NM.RemoteConnection] = []
+        deactivated_wrong = False
+        other_installed_autoconnect = False
+
+        for c in gsm_conns:
+            s_con = c.get_setting_connection()
+            s_gsm = c.get_setting_gsm()
+            if not s_con or not s_gsm:
+                continue
+            c_sim = (s_gsm.get_sim_id() or "").strip()
+            c_op = (s_gsm.get_sim_operator_id() or "").strip()
+            c_apn = (s_gsm.get_apn() or "").strip()
+            prio = s_con.get_autoconnect_priority()
+
+            if iccid and c_sim == iccid:
+                matching.append(c)
+                need_mod = False
+                clone = NM.SimpleConnection.new_clone(c)
+                sc = clone.get_setting_connection()
+                sg = clone.get_setting_gsm()
+                if prio < 10 and s_con.get_autoconnect():
+                    sc.props.autoconnect_priority = 10
+                    need_mod = True
+                if op_code and not c_op:
+                    sg.props.sim_operator_id = op_code
+                    need_mod = True
+                if need_mod:
+                    self._commit_connection(c, clone, f"prioritize {c.get_id()}")
+            elif iccid and c_sim and c_sim in installed_iccids and c_sim != iccid:
+                # Belongs to the peer installed SIM in a Dual-SIM setup: do NOT demote or deactivate!
+                if s_con.get_autoconnect():
+                    other_installed_autoconnect = True
+                ac = active_by_uuid.get(c.get_uuid())
+                if ac and this_dev and this_dev in ac.get_devices():
+                    log(
+                        f"{modem_path}: deactivating peer-SIM profile '{c.get_id()}' "
+                        f"running on wrong modem (sim-id={c_sim} != {iccid})"
+                    )
+                    self._deactivate_active(ac, c.get_id())
+                    deactivated_wrong = True
+            elif iccid and c_sim and c_sim != iccid:
+                # Truly removed/swapped-out SIM
+                if prio > -10:
+                    clone = NM.SimpleConnection.new_clone(c)
+                    clone.get_setting_connection().props.autoconnect_priority = -10
+                    self._commit_connection(c, clone, f"demote {c.get_id()}")
+                ac = active_by_uuid.get(c.get_uuid())
+                if ac:
+                    log(
+                        f"{modem_path}: deactivating removed-SIM profile '{c.get_id()}' "
+                        f"(sim-id={c_sim} not installed)"
+                    )
+                    self._deactivate_active(ac, c.get_id())
+                    deactivated_wrong = True
+            elif not c_sim and c_apn:
+                # Unbound manual profile: accept for this SIM only if operator
+                # matches or APN does not belong exclusively to another MCC.
+                if (c_op and op_code and c_op == op_code) or (
+                    not c_op and not self.db.is_foreign_carrier_apn(c_apn, mcc)
+                ):
+                    matching.append(c)
+
+        if matching:
+            # If the user removed the previously primary SIM so no installed SIM
+            # currently has autoconnect enabled, promote this SIM's profile.
+            if not other_installed_autoconnect and not any(
+                c.get_setting_connection().get_autoconnect() for c in matching
+            ):
+                primary = matching[0]
+                clone = NM.SimpleConnection.new_clone(primary)
+                clone.get_setting_connection().props.autoconnect = True
+                clone.get_setting_connection().props.autoconnect_priority = 10
+                self._commit_connection(primary, clone, f"promote {primary.get_id()} to primary data SIM")
+            repaired_con: NM.RemoteConnection | None = None
+            for c in matching:
+                s_gsm = c.get_setting_gsm()
+                c_sim = (s_gsm.get_sim_id() or "").strip()
+                c_apn = (s_gsm.get_apn() or "").strip()
+                if iccid and c_sim == iccid and self.db.is_foreign_carrier_apn(c_apn, mcc):
+                    resolved = self._resolve_carrier_apn(
+                        m3, mcc, mnc, imsi, spn, gid1, iccid
+                    )
+                    if resolved and resolved.apn.lower() != c_apn.lower():
+                        clone = NM.SimpleConnection.new_clone(c)
+                        sg = clone.get_setting_gsm()
+                        sg.props.apn = resolved.apn
+                        sg.props.home_only = False
+                        if resolved.user:
+                            sg.props.username = resolved.user
+                        if resolved.password:
+                            sg.props.password = resolved.password
+                            sg.props.password_flags = NM.SettingSecretFlags.NONE
+                        s_ip4 = clone.get_setting_ip4_config()
+                        if not s_ip4:
+                            s_ip4 = NM.SettingIP4Config.new()
+                            clone.add_setting(s_ip4)
+                        s_ip6 = clone.get_setting_ip6_config()
+                        if not s_ip6:
+                            s_ip6 = NM.SettingIP6Config.new()
+                            clone.add_setting(s_ip6)
+                        apply_ip_protocol(s_ip4, s_ip6, resolved.protocol)
+                        self._commit_connection(c, clone, f"repair {c.get_id()}")
+                        log(
+                            f"{modem_path}: repaired cross-MCC stale APN on '{c.get_id()}': "
+                            f"{c_apn} -> {resolved.apn} (sim-id={iccid}, via={resolved.source})"
+                        )
+                        repaired_con = c
+                        ac = active_by_uuid.get(c.get_uuid())
+                        if ac:
+                            self._deactivate_active(ac, c.get_id())
+
+            key = (modem_path, iccid or imsi)
+            if key not in self.logged_existing:
+                self.logged_existing.add(key)
+                log(
+                    f"{modem_path}: GSM profile ready for SIM {iccid or imsi} "
+                    f"(mccmnc={op_code or '-'}, profile='{matching[0].get_id()}')"
+                )
+
+            if (deactivated_wrong or repaired_con) and self.nm.wwan_get_enabled():
+                target = repaired_con or next(
+                    (c for c in matching if c.get_setting_connection().get_autoconnect()),
+                    None,
+                )
+                if target and target.get_setting_connection().get_autoconnect():
+                    if target.get_uuid() not in active_by_uuid or target is repaired_con:
+                        GLib.timeout_add(
+                            1000,
+                            lambda t=target, mp=modem_path: (
+                                self._activate_connection(t, mp),
+                                False,
+                            )[1],
+                        )
+            return
+
+        sim_key = iccid or imsi
+        if sim_key in self.provisioning_sims:
+            return
+
+        resolved = self._resolve_carrier_apn(m3, mcc, mnc, imsi, spn, gid1, iccid)
+        if not resolved:
+            # If not in DB yet and not attached yet, wait for packet-service-state signal
+            ps = (
+                m3.get_packet_service_state()
+                if m3
+                else MM.Modem3gppPacketServiceState.UNKNOWN
+            )
+            if ps != MM.Modem3gppPacketServiceState.ATTACHED:
+                return
+            log(
+                f"{modem_path}: no APN found for SIM {iccid or imsi} "
+                f"(mccmnc={op_code}, spn='{spn}', gid1='{gid1}')"
+            )
+            return
+
+        # In Dual-SIM DSDS, MOLY only grants mobile data (+EDALLOW=1) to one SIM
+        # at a time. Auto-connect only the first/primary SIM; keep the secondary
+        # SIM's ICCID-bound profile ready for 1-tap switching without boot races.
+        want_autoconnect = not other_installed_autoconnect and not active_by_uuid
+        name = clean_display_name(spn, resolved)
+        con = NM.SimpleConnection.new()
+
+        s_con = NM.SettingConnection.new()
+        s_con.props.id = name
+        s_con.props.uuid = NM.utils_uuid_generate()
+        s_con.props.type = "gsm"
+        s_con.props.autoconnect = want_autoconnect
+        s_con.props.autoconnect_priority = 10 if want_autoconnect else 5
+        con.add_setting(s_con)
+
+        s_gsm = NM.SettingGsm.new()
+        s_gsm.props.apn = resolved.apn
+        s_gsm.props.home_only = False
+        if iccid:
+            s_gsm.props.sim_id = iccid
+        if op_code:
+            s_gsm.props.sim_operator_id = op_code
+        if resolved.user:
+            s_gsm.props.username = resolved.user
+        if resolved.password:
+            s_gsm.props.password = resolved.password
+            s_gsm.props.password_flags = NM.SettingSecretFlags.NONE
+        con.add_setting(s_gsm)
+
+        s_ip4 = NM.SettingIP4Config.new()
+        s_ip6 = NM.SettingIP6Config.new()
+        apply_ip_protocol(s_ip4, s_ip6, resolved.protocol)
+        con.add_setting(s_ip4)
+        con.add_setting(s_ip6)
+
+        s_user = NM.SettingUser.new()
+        s_user.set_data(USER_KEY_MANAGED, "true")
+        if iccid:
+            s_user.set_data(USER_KEY_SIM_ID, iccid)
+        if op_code:
+            s_user.set_data(USER_KEY_MCCMNC, op_code)
+        s_user.set_data(USER_KEY_SOURCE, resolved.source)
+        con.add_setting(s_user)
+
+        self.provisioning_sims.add(sim_key)
+
+        def on_added(client, res, _data):
+            self.provisioning_sims.discard(sim_key)
+            try:
+                remote = client.add_connection_finish(res)
+                log(
+                    f"{modem_path}: auto-provisioned GSM profile '{name}' "
+                    f"(apn={resolved.apn}, proto={resolved.protocol}, "
+                    f"autoconnect={want_autoconnect}, "
+                    f"sim-id={iccid or '-'}, mccmnc={op_code or '-'}, via={resolved.source})"
+                )
+                if want_autoconnect and not active_by_uuid and self.nm.wwan_get_enabled():
+                    self._activate_connection(remote, modem_path)
+            except Exception as exc:
+                log(f"{modem_path}: failed adding GSM profile '{name}': {exc}")
+
+        self.nm.add_connection_async(con, True, None, on_added, None)
+
+    def run(self) -> int:
+        def on_quit(*_args):
+            self.loop.quit()
+            return False
+
+        add_sig = GLibUnix.signal_add if GLibUnix is not None else GLib.unix_signal_add
+        add_sig(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_quit)
+        add_sig(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_quit)
+        self._schedule_reconcile(200)
+        self.loop.run()
+        return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(AutoApnDaemon().run())

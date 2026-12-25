@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""
+mtk-euicc-atd: Removable eUICC (GSMA SGP.22) AT-command PTY proxy for MT6789.
+
+Bridges MediaTek MOLY's dedicated per-SIM ATCI CMUX channels:
+  - /dev/wwan0at4 (DLCI 26, SIM1 ATCI) -> /run/mtk-euicc/sim1
+  - /dev/wwan0at5 (DLCI 27, SIM2 ATCI) -> /run/mtk-euicc/sim2
+
+Why a PTY proxy is required for standard upstream lpac / lpa-gtk:
+  1. Linux WWAN AT char devices (/dev/wwan0at*) do not implement termios
+     ioctls (tcgetattr/tcsetattr), which lpac's 'at' APDU driver requires.
+  2. MT6789 MOLY returns a bare integer ('1') for AT+CCHO="<AID>" instead of
+     3GPP TS 27.007 '+CCHO: 1', which lpac's AT parser expects.
+  3. Filters stray unsolicited URCs on the ATCI channel and automatically
+     closes leaked logical channels if an lpac client exits abnormally.
+"""
+
+import errno
+import grp
+import os
+import pty
+import re
+import select
+import signal
+import sys
+import termios
+import threading
+import time
+import tty
+
+RUN_DIR = "/run/mtk-euicc"
+SLOTS = (
+    (1, "/dev/wwan0at4"),
+    (2, "/dev/wwan0at5"),
+)
+
+BARE_INT_RE = re.compile(r"^\d{1,2}$")
+CCHO_REPLY_RE = re.compile(r"^\+CCHO:\s*(\d{1,2})\s*$", re.IGNORECASE)
+CGLA_REPLY_RE = re.compile(r"^\+CGLA:\s*(.+)$", re.IGNORECASE)
+CCHO_CMD_RE = re.compile(r"^AT\+CCHO=\"([0-9A-Fa-f]+)\"$", re.IGNORECASE)
+CCHC_CMD_RE = re.compile(r"^AT\+CCHC=(\d{1,2})$", re.IGNORECASE)
+CGLA_CMD_RE = re.compile(r"^AT\+CGLA=(\d{1,2}),", re.IGNORECASE)
+TEST_CAP_CMDS = {"AT+CCHO=?", "AT+CCHC=?", "AT+CGLA=?"}
+
+
+def log(msg: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')} mtk-euicc-atd: {msg}", flush=True)
+
+
+def plugdev_gid() -> int:
+    for name in ("plugdev", "wheel"):
+        try:
+            return grp.getgrnam(name).gr_gid
+        except KeyError:
+            continue
+    return 0
+
+
+class SlotProxy:
+    def __init__(self, slot: int, dev_path: str, gid: int) -> None:
+        self.slot = slot
+        self.dev_path = dev_path
+        self.gid = gid
+        self.link_path = os.path.join(RUN_DIR, f"sim{slot}")
+        self.master_fd: int = -1
+        self.slave_keepalive_fd: int = -1
+        self.slave_name: str = ""
+        self.modem_fd: int = -1
+        self.lock = threading.Lock()
+        self.open_channel: int | None = None
+        self.stop_ev = threading.Event()
+
+    def _setup_pty(self) -> None:
+        master, slave = pty.openpty()
+        slave_name = os.ttyname(slave)
+        tty.setraw(slave)
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG | termios.IEXTEN)
+        attrs[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR | termios.IXON | termios.IXOFF)
+        attrs[1] &= ~termios.OPOST
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        os.chown(slave_name, 0, self.gid)
+        os.chmod(slave_name, 0o660)
+        os.set_blocking(master, False)
+
+        # Keep slave fd open inside the daemon so client close() never triggers EIO on master
+        self.master_fd = master
+        self.slave_keepalive_fd = slave
+        self.slave_name = slave_name
+
+        tmp_link = f"{self.link_path}.tmp.{os.getpid()}"
+        try:
+            os.unlink(tmp_link)
+        except OSError:
+            pass
+        os.symlink(slave_name, tmp_link)
+        os.replace(tmp_link, self.link_path)
+        log(f"slot {self.slot}: {self.link_path} -> {slave_name} (backing {self.dev_path})")
+
+    def _close_modem(self) -> None:
+        if self.modem_fd >= 0:
+            try:
+                os.close(self.modem_fd)
+            except OSError:
+                pass
+            self.modem_fd = -1
+        self.open_channel = None
+
+    def _ensure_modem(self) -> bool:
+        if self.modem_fd >= 0:
+            return True
+        if not os.path.exists(self.dev_path):
+            return False
+        try:
+            fd = os.open(self.dev_path, os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+        except OSError as exc:
+            log(f"slot {self.slot}: cannot open {self.dev_path}: {exc}")
+            return False
+        self.modem_fd = fd
+        self._drain_modem()
+        # Disable echo on this ATCI DLCI so responses are clean
+        self._raw_at("ATE0", timeout=3.0)
+        return True
+
+    def _drain_modem(self) -> None:
+        if self.modem_fd < 0:
+            return
+        for _ in range(32):
+            r, _, _ = select.select([self.modem_fd], [], [], 0.0)
+            if not r:
+                break
+            try:
+                data = os.read(self.modem_fd, 4096)
+                if not data:
+                    break
+            except OSError:
+                break
+
+    def _raw_at(self, cmd: str, timeout: float = 15.0) -> tuple[bool, list[str], str]:
+        """Send an AT command to the backing WWAN AT port and parse lines until OK/ERROR."""
+        if self.modem_fd < 0:
+            return False, [], "ERROR"
+        self._drain_modem()
+        payload = (cmd + "\r\n").encode("ascii", errors="ignore")
+        off = 0
+        while off < len(payload):
+            try:
+                n = os.write(self.modem_fd, payload[off:])
+                if n <= 0:
+                    self._close_modem()
+                    return False, [], "ERROR"
+                off += n
+            except BlockingIOError:
+                select.select([], [self.modem_fd], [], 1.0)
+            except OSError:
+                self._close_modem()
+                return False, [], "ERROR"
+
+        buf = b""
+        deadline = time.monotonic() + timeout
+        lines: list[str] = []
+        cmd_upper = cmd.strip().upper()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                log(f"slot {self.slot}: timeout waiting for '{cmd[:32]}'")
+                return False, lines, "ERROR"
+            r, _, _ = select.select([self.modem_fd], [], [], min(rem, 0.5))
+            if not r:
+                continue
+            try:
+                chunk = os.read(self.modem_fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError:
+                self._close_modem()
+                return False, lines, "ERROR"
+            if not chunk:
+                self._close_modem()
+                return False, lines, "ERROR"
+            buf += chunk
+            while b"\n" in buf:
+                raw_ln, buf = buf.split(b"\n", 1)
+                ln = raw_ln.replace(b"\r", b"").decode("latin1", errors="ignore").strip()
+                if not ln:
+                    continue
+                if ln.upper() == cmd_upper:
+                    continue
+                if ln == "OK":
+                    return True, lines, "OK"
+                if ln == "ERROR" or ln.startswith("+CME ERROR:") or ln.startswith("+CMS ERROR:"):
+                    return False, lines, ln
+                lines.append(ln)
+
+    def _handle_command(self, raw_cmd: str) -> bytes:
+        cmd = raw_cmd.strip()
+        if not cmd:
+            return b""
+        cmd_u = cmd.upper()
+
+        # Hard safety guard: AT+EDALLOW? hangs MOLY ATCI permanently
+        if cmd_u.startswith("AT+EDALLOW?"):
+            return b"\r\nERROR\r\n"
+
+        with self.lock:
+            if not self._ensure_modem():
+                return b"\r\nERROR\r\n"
+
+            # Every new lpac session starts with 'AT': flush any unread reply
+            # bytes left in the PTY slave queue by an abruptly killed previous
+            # client and reclaim any orphaned ISD-R logical channel.
+            if cmd_u == "AT":
+                try:
+                    termios.tcflush(self.slave_keepalive_fd, termios.TCIFLUSH)
+                except OSError:
+                    pass
+                if self.open_channel is not None:
+                    self._raw_at(f"AT+CCHC={self.open_channel}", timeout=5.0)
+                    self.open_channel = None
+                ok, _, _ = self._raw_at("AT", timeout=5.0)
+                return b"\r\nOK\r\n" if ok else b"\r\nERROR\r\n"
+
+            if cmd_u in TEST_CAP_CMDS:
+                ok, _, _ = self._raw_at(cmd, timeout=5.0)
+                if not ok:
+                    ok, _, _ = self._raw_at("AT", timeout=5.0)
+                return b"\r\nOK\r\n" if ok else b"\r\nERROR\r\n"
+
+            if CCHO_CMD_RE.match(cmd):
+                # Reclaim any orphaned logical channel left by a crashed client
+                if self.open_channel is not None:
+                    self._raw_at(f"AT+CCHC={self.open_channel}", timeout=5.0)
+                    self.open_channel = None
+                ok, lines, _status = self._raw_at(cmd, timeout=15.0)
+                if not ok:
+                    return b"\r\nERROR\r\n"
+                ch: int | None = None
+                for ln in lines:
+                    m = CCHO_REPLY_RE.match(ln)
+                    if m:
+                        ch = int(m.group(1))
+                        break
+                    if BARE_INT_RE.match(ln):
+                        ch = int(ln)
+                        break
+                if ch is None or ch < 1 or ch > 19:
+                    log(f"slot {self.slot}: unexpected +CCHO reply: {lines!r}")
+                    return b"\r\nERROR\r\n"
+                self.open_channel = ch
+                return f"\r\n+CCHO: {ch}\r\n\r\nOK\r\n".encode("ascii")
+
+            m_cchc = CCHC_CMD_RE.match(cmd)
+            if m_cchc:
+                ch = int(m_cchc.group(1))
+                ok, _, _status = self._raw_at(cmd, timeout=10.0)
+                if self.open_channel == ch:
+                    self.open_channel = None
+                return b"\r\nOK\r\n" if ok else b"\r\nERROR\r\n"
+
+            if CGLA_CMD_RE.match(cmd):
+                ok, lines, _status = self._raw_at(cmd, timeout=30.0)
+                if not ok:
+                    return b"\r\nERROR\r\n"
+                cgla_lines = [ln for ln in lines if CGLA_REPLY_RE.match(ln)]
+                if cgla_lines:
+                    body = "\r\n".join(cgla_lines)
+                    return f"\r\n{body}\r\n\r\nOK\r\n".encode("ascii", errors="ignore")
+                return b"\r\nOK\r\n"
+
+            # Pass through basic AT / ATE0 / etc.
+            ok, lines, _status = self._raw_at(cmd, timeout=10.0)
+            if not ok:
+                return b"\r\nERROR\r\n"
+            filtered = [ln for ln in lines if not ln.startswith("+EIND:") and not ln.startswith("+CEREG:")]
+            if filtered:
+                body = "\r\n".join(filtered)
+                return f"\r\n{body}\r\n\r\nOK\r\n".encode("ascii", errors="ignore")
+            return b"\r\nOK\r\n"
+
+    def _write_pty(self, data: bytes) -> None:
+        if not data or self.master_fd < 0:
+            return
+        off = 0
+        while off < len(data):
+            try:
+                n = os.write(self.master_fd, data[off:])
+                if n <= 0:
+                    break
+                off += n
+            except BlockingIOError:
+                select.select([], [self.master_fd], [], 1.0)
+            except OSError:
+                break
+
+    def run(self) -> None:
+        # Wait until kernel CMUX exposes this slot's ATCI port before creating symlink
+        while not self.stop_ev.is_set() and not os.path.exists(self.dev_path):
+            self.stop_ev.wait(1.0)
+        if self.stop_ev.is_set():
+            return
+
+        self._setup_pty()
+        with self.lock:
+            self._ensure_modem()
+        rx_buf = b""
+        while not self.stop_ev.is_set():
+            r, _, _ = select.select([self.master_fd], [], [], 0.5)
+            if not r:
+                continue
+            try:
+                chunk = os.read(self.master_fd, 4096)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EINTR):
+                    continue
+                if exc.errno == errno.EIO:
+                    time.sleep(0.1)
+                    continue
+                break
+            if not chunk:
+                time.sleep(0.1)
+                continue
+            rx_buf += chunk
+            while True:
+                cr = rx_buf.find(b"\r")
+                lf = rx_buf.find(b"\n")
+                idxs = [i for i in (cr, lf) if i >= 0]
+                if not idxs:
+                    break
+                cut = min(idxs)
+                line = rx_buf[:cut]
+                # Consume \r\n together
+                if cut == cr and lf == cr + 1:
+                    rx_buf = rx_buf[cut + 2:]
+                else:
+                    rx_buf = rx_buf[cut + 1:]
+                text = line.decode("latin1", errors="ignore").strip()
+                if not text:
+                    continue
+                reply = self._handle_command(text)
+                self._write_pty(reply)
+
+    def cleanup(self) -> None:
+        self.stop_ev.set()
+        self._close_modem()
+        try:
+            if os.path.lexists(self.link_path):
+                os.unlink(self.link_path)
+        except OSError:
+            pass
+        for fd in (self.master_fd, self.slave_keepalive_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def main() -> int:
+    os.makedirs(RUN_DIR, mode=0o755, exist_ok=True)
+    gid = plugdev_gid()
+    proxies = [SlotProxy(slot, path, gid) for slot, path in SLOTS]
+    stop_main = threading.Event()
+
+    def on_sig(_sig, _frame):
+        for p in proxies:
+            p.stop_ev.set()
+        stop_main.set()
+
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+
+    threads = []
+    for p in proxies:
+        t = threading.Thread(target=p.run, name=f"euicc-sim{p.slot}", daemon=True)
+        t.start()
+        threads.append(t)
+
+    try:
+        while not stop_main.is_set():
+            stop_main.wait(1.0)
+    finally:
+        for p in proxies:
+            p.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
